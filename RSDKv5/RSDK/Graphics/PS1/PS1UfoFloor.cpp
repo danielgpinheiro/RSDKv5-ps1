@@ -67,7 +67,8 @@ inline uint16 PS1FloorClutColour(uint16 c) // PS1Sprites.cpp's PS1ClutColour
 // The CLUT a tile image takes under bank b. 4-bit images: bank 0 their own; banks 1-7 copies of the scene's tile CLUTs
 // with that bank's colours, in the tile CLUT slots the scene leaves free (from the last one down). 8-bit images: the
 // bank's 256-entry row (240 + b). A copy is uploaded when its colours changed (the raw palette entries kept to compare) or
-// after a frame with a screen fade / tint (they recolour the frame's CLUT uploads: VRAM then holds recoloured copies);
+// at its first use after a frame with a screen fade / tint (they recolour the frame's CLUT uploads: VRAM then holds
+// recoloured copies, so all of them are dropped then, MA-229);
 // the first frame of a fade sees the floor unfaded (not seen: fades start from nothing or from full white).
 const PS1TileClut *s_cl = NULL;
 int32 s_nc              = 0;
@@ -810,6 +811,13 @@ __attribute__((optimize("O2"))) void PS1UfoFloorDraw(TileLayer *layer)
         uint32 fades = g_ps1FadeCalls + g_ps1FadeOpaque + g_ps1TintGrey; // the last frame recoloured its CLUT uploads
         s_force      = fades != s_fadeSeen || g_ps1VramGen != s_vramGen;
         s_fadeSeen = fades, s_vramGen = g_ps1VramGen;
+        // MA-229: every copy uploaded before is stale, not only those this frame uses: a copy first used in a fade frame
+        // (UFO4's bank-7 minimap copy, uploaded on the stage's first frame under the fade from white) kept its whitened
+        // colours while s_raw / s_pal8 said current, and the far floor flashed white whenever a cell used it again
+        if (s_force) {
+            memset(s_rawOk, 0, sizeof(s_rawOk));
+            s_sum8Ok = 0;
+        }
     }
 
     if (pattern) { // 7.5: the forward distances its two clip lines see (a line past the horizon: to the draw distance)
