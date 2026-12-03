@@ -69,6 +69,11 @@ void CPZBoss_StageLoad(void)
         case ID_SONIC: RSDK.LoadSpriteAnimation("CPZ/MBMSonic.bin", SCOPE_STAGE); break;
         case ID_TAILS: RSDK.LoadSpriteAnimation("CPZ/MBMTails.bin", SCOPE_STAGE); break;
         case ID_KNUCKLES: RSDK.LoadSpriteAnimation("CPZ/MBMKnux.bin", SCOPE_STAGE); break;
+#if MANIA_USE_PLUS
+        // MA-227: Mighty and Ray too (SetupArena loads theirs): loaded only there, after the bindings, their picture drew nothing
+        case ID_MIGHTY: RSDK.LoadSpriteAnimation("CPZ/MBMMighty.bin", SCOPE_STAGE); break;
+        case ID_RAY: RSDK.LoadSpriteAnimation("CPZ/MBMRay.bin", SCOPE_STAGE); break;
+#endif
     }
 #endif
 
