@@ -1,0 +1,51 @@
+# MA-228 variant B (user 2026-12-03: a 1-up and the Super transformation together crashed the 2 MB disc): GHZ1
+# (BOOT=1,0), Sonic with the seven emeralds and @R0@ rings; right from 240, jump at @JF@, the Super button (Y) at @YF@;
+# at @RF@ rings 99 with the next extra life at 100, so the ring row at x 324-372 (~f 340) gives the 1-up during the
+# transformation / the Super theme. Every 10 frames the player, the music stack and the XA / group counters; the run
+# must reach frame 1500 (a hang stops perfTick: GDB times out)
+set $set = 0
+break perfTick if g_ps1PerfFrames % 10 == 0 || g_ps1PerfFrames == 200 || g_ps1PerfFrames == 240 || g_ps1PerfFrames == @JF@ || g_ps1PerfFrames == @JF@ + 14 || g_ps1PerfFrames == @YF@ || g_ps1PerfFrames == @YF@ + 3 || g_ps1PerfFrames == @RF@
+commands
+silent
+set $p = (struct EntityPlayer *)RSDK::objectEntityPtr[0]
+if !$set && g_ps1PerfFrames >= 200
+  set var $p->rings = @R0@
+  set var $p->ringExtraLife = 200
+  set var ((SaveRAM *)SaveGame->saveRAM)->collectedEmeralds = 0x7F
+  set $set = 1
+end
+if g_ps1PerfFrames == @RF@
+  set var $p->rings = 99
+  set var $p->ringExtraLife = 100
+end
+if g_ps1PerfFrames == 240
+  set g_ps1PadTestMask = 0x8
+end
+if g_ps1PerfFrames == @JF@
+  set g_ps1PadTestMask = 0x18
+end
+if g_ps1PerfFrames == @JF@ + 14
+  set g_ps1PadTestMask = 0x8
+end
+if g_ps1PerfFrames == @YF@
+  set g_ps1PadTestMask = 0x108
+end
+if g_ps1PerfFrames == @YF@ + 3
+  set g_ps1PadTestMask = 0x8
+end
+if g_ps1PerfFrames % 10 == 0
+  printf "F %u x=%d y=%d rings=%d lives=%d super=%d anim=%d aniFrames=%d active=%d groupLoads=%u miss=%u xaStarts=%u xaForced=%u xaAborts=%u xaGiveUps=%u vs=%u lv=%u hbl=%u\n", g_ps1PerfFrames, $p->position.x >> 16, $p->position.y >> 16, $p->rings, $p->lives, $p->superState, $p->animator.animationID, $p->aniFrames, Music->activeTrack, g_ps1AtlasGroupLoads, *(unsigned *)&g_ps1SpriteMissing, g_ps1XaStarts, g_ps1XaForcedStops, g_ps1XaAborts, g_ps1XaGiveUps, g_ps1PerfVsyncs, g_ps1PerfLastVsyncs, g_ps1PerfLastHbl
+end
+if g_ps1PerfFrames >= 1500
+  printf "END f=%u oom=%u stgFail=%u stackOver=%u\n", g_ps1PerfFrames, g_ps1OutOfMemory, g_ps1StorageFail[0], g_ps1StackOverflow
+  quit
+end
+continue
+end
+break PS1OutOfMemory
+commands
+printf "OOM\n"
+bt 8
+quit
+end
+continue

@@ -1,0 +1,46 @@
+# MA-228 (user 2026-12-03: a 1-up and the Super transformation together crashed the 2 MB disc): GHZ1 (BOOT=1,0), Sonic
+# with the seven emeralds and 99 rings; right from 240, jump at 316 (the ring row at x 324-372: the first ring is the
+# 1-up at ~f 340), the Super button (Plus: Y, Triangle) pressed in the air at @YF@. Every 10 frames: the player, the
+# music stack and the XA / group-load counters; the run must reach frame 1500 (a hang stops perfTick: GDB times out)
+set $set = 0
+break perfTick if g_ps1PerfFrames % 10 == 0 || g_ps1PerfFrames == 240 || g_ps1PerfFrames == 316 || g_ps1PerfFrames == 330 || g_ps1PerfFrames == @YF@ || g_ps1PerfFrames == @YF@ + 3
+commands
+silent
+set $p = (struct EntityPlayer *)RSDK::objectEntityPtr[0]
+if !$set && g_ps1PerfFrames >= 200
+  set var $p->rings = 99
+  set var $p->ringExtraLife = 100
+  set var ((SaveRAM *)SaveGame->saveRAM)->collectedEmeralds = 0x7F
+  set $set = 1
+end
+if g_ps1PerfFrames == 240
+  set g_ps1PadTestMask = 0x8
+end
+if g_ps1PerfFrames == 316
+  set g_ps1PadTestMask = 0x18
+end
+if g_ps1PerfFrames == 330
+  set g_ps1PadTestMask = 0x8
+end
+if g_ps1PerfFrames == @YF@
+  set g_ps1PadTestMask = 0x108
+end
+if g_ps1PerfFrames == @YF@ + 3
+  set g_ps1PadTestMask = 0x8
+end
+if g_ps1PerfFrames % 10 == 0
+  printf "F %u x=%d y=%d rings=%d lives=%d super=%d anim=%d aniFrames=%d active=%d groupLoads=%u miss=%u xaStarts=%u xaForced=%u xaAborts=%u xaGiveUps=%u vs=%u lv=%u hbl=%u\n", g_ps1PerfFrames, $p->position.x >> 16, $p->position.y >> 16, $p->rings, $p->lives, $p->superState, $p->animator.animationID, $p->aniFrames, Music->activeTrack, g_ps1AtlasGroupLoads, *(unsigned *)&g_ps1SpriteMissing, g_ps1XaStarts, g_ps1XaForcedStops, g_ps1XaAborts, g_ps1XaGiveUps, g_ps1PerfVsyncs, g_ps1PerfLastVsyncs, g_ps1PerfLastHbl
+end
+if g_ps1PerfFrames >= 1500
+  printf "END f=%u oom=%u stgFail=%u stackOver=%u\n", g_ps1PerfFrames, g_ps1OutOfMemory, g_ps1StorageFail[0], g_ps1StackOverflow
+  quit
+end
+continue
+end
+break PS1OutOfMemory
+commands
+printf "OOM\n"
+bt 8
+quit
+end
+continue
