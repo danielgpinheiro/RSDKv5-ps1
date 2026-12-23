@@ -994,10 +994,12 @@ void PS1TintInvertRect(int32 x, int32 y, int32 w, int32 h)
 // docs/ports/mania/32 9r: INK_UNMASKED over a rectangle (clipped to the screen): the PC writes the colour wherever the frame does not
 // hold the mask colour (SPZ1's ShopWindow: everything behind the lit panel turns dark, the player and his shield
 // included). The frame as drawn so far tells it by bit 15 (4.1b: the mask colour's CLUT entries and flats keep it
-// clear, every other pixel has it set). Per row, as PS1TintInvertRect: the row is copied to the scratch row, filled with
-// the colour (bit 15 forced), the copy drawn back as a 15-bit texture modulated to black with semi-transparency B + F:
-// texels with bit 15 (not the mask colour) blend B + 0 = the colour, the others draw opaque black with bit 15 clear;
-// then a fill of the mask colour with the mask test on restores exactly those. The PC's pixels and mask bits.
+// clear, every other pixel has it set). docs/perf/82 §8: the frame itself is the texture, read as 4-bit texels: a pixel
+// is four of them, the last one its bits 12-15. A quad stretched 4:1 takes that one for every pixel (U = 4 * column + 3)
+// with a CLUT whose entries 0-7 are transparent and 8-15 the colour: bit 15 set draws the colour (bit 15 set), the mask
+// colour's pixels stay as they are. The PC's pixels and mask bits in one pass; each pixel is read before it is written
+// and never again, so the texture cache is cleared only once, before. U has 8 bits: a page (64 columns) is a quad of up
+// to 63 columns and one of its last column.
 volatile uint32 g_ps1UnmaskedRects = 0;
 void PS1UnmaskedRect(int32 x, int32 y, int32 w, int32 h, uint32 bgr)
 {
@@ -1007,60 +1009,44 @@ void PS1UnmaskedRect(int32 x, int32 y, int32 w, int32 h, uint32 bgr)
     x1 = x1 > sw ? sw : x1, y1 = y1 > sh ? sh : y1;
     if (x1 <= x || y1 <= y)
         return;
-    w = x1 - x;
-    // the mask colour as the GPU writes it (its 5-bit channels, as its CLUT entries hold them: PS1ClutColour)
-    uint16 mc   = PS1ClutColour((uint16)maskColor);
-    uint32 mbgr = (uint32)((mc >> 10) & 31) << 19 | (uint32)((mc >> 5) & 31) << 11 | (uint32)(mc & 31) << 3;
-    uint32 by   = (uint32)PS1ChainBufferY();
-    int32 pages  = ((x1 - 1) >> 8) - (x >> 8) + 1;
-    int32 perRow = 11 + pages * 6 + 6;
-    for (int32 row0 = y; row0 < y1; row0 += 16) {
-        int32 rows   = y1 - row0 < 16 ? y1 - row0 : 16;
-        uint32_t *wr = PS1ChainSpanBegin(rows * perRow);
-        if (!wr)
-            return;
-        uint32_t *hdr = NULL, *p = wr;
-        int32 lastWords = 0;
-#define PS1_UNM_FRAG(N)                                                                                                \
-    do {                                                                                                               \
-        if (hdr)                                                                                                       \
-            *hdr = (uint32_t)lastWords << 24 | ((uintptr_t)p & 0xFFFFFF);                                              \
-        hdr = p++, lastWords = (N);                                                                                    \
-    } while (0)
-        for (int32 row = row0; row < row0 + rows; ++row) {
-            PS1_UNM_FRAG(10);
-            *p++ = 0x80000000; // VRAM to VRAM: the row as drawn so far -> the scratch row
-            *p++ = (by + (uint32)row) << 16 | (uint32)x;
-            *p++ = (uint32)PS1_TINT_SCRATCH_Y << 16 | (uint32)x;
-            *p++ = 1u << 16 | (uint32)w;
-            *p++ = 0x01000000; // clear the texture cache (it may hold the scratch row's last copy)
-            *p++ = 0xE6000001; // bit 15 forced on
-            *p++ = 0x60000000 | bgr;
-            *p++ = (uint32)(uint16)row << 16 | (uint16)x;
-            *p++ = 1u << 16 | (uint32)w;
-            *p++ = 0xE6000000; // bit 15 from the texels, no test
-            for (int32 px = x; px < x1;) {
-                int32 page = px >> 8, pe = (page + 1) << 8, pw = (x1 < pe ? x1 : pe) - px;
-                PS1_UNM_FRAG(5);
-                // texpage: X base page * 256 halfwords, Y base 256 (the scratch row), semi mode 1 (B + F), 15-bit direct
-                *p++ = 0xE1000000 | (uint32)(page * 4) | 1u << 4 | 1u << 5 | 2u << 7;
-                *p++ = 0x66000000; // textured rectangle, modulated by black, semi-transparent
-                *p++ = (uint32)(uint16)row << 16 | (uint16)px;
-                *p++ = (uint32)(PS1_TINT_SCRATCH_Y - 256) << 8 | (uint32)(px & 0xFF);
-                *p++ = 1u << 16 | (uint32)pw;
-                px += pw;
-            }
-            PS1_UNM_FRAG(5);
-            *p++ = 0xE6000002; // only pixels with bit 15 clear (the mask colour's): back to it
-            *p++ = 0x60000000 | mbgr;
-            *p++ = (uint32)(uint16)row << 16 | (uint16)x;
-            *p++ = 1u << 16 | (uint32)w;
-            *p++ = 0xE6000000;
-        }
-#undef PS1_UNM_FRAG
-        PS1ChainSpanEnd(hdr, lastWords, p);
+    int32 pages  = ((x1 - 1) >> 6) - (x >> 6) + 1; // at most 5 (320 columns): 113 words
+    uint32_t *wr = PS1ChainSpanBegin(13 + pages * 20);
+    if (!wr)
+        return;
+    uint32_t *hdr = wr, *p = wr + 1;
+    uint32 colour = 0x8000 | ((bgr >> 19) & 31) << 10 | ((bgr >> 11) & 31) << 5 | ((bgr >> 3) & 31);
+    *p++ = 0xA0000000; // the CLUT, at the start of the tint's scratch row (each use of the row writes it first)
+    *p++ = (uint32)PS1_TINT_SCRATCH_Y << 16;
+    *p++ = 1u << 16 | 16;
+    for (int32 i = 0; i < 8; ++i) *p++ = i < 4 ? 0 : colour << 16 | colour;
+    *p++ = 0x01000000; // clear the texture and CLUT caches
+    int32 words = 12;
+    uint32 by   = (uint32)PS1ChainBufferY(); // the buffer this chain draws into (0 / 256): the texture's page row
+    while (x < x1) {
+        int32 col = x & 63, n = col == 63 ? 1 : 63 - col;
+        if (n > x1 - x)
+            n = x1 - x;
+        uint32 u0 = (uint32)col * 4 + 3, u1 = col == 63 ? u0 : u0 + (uint32)n * 4;
+        uint32 xr = (uint32)(x + n), top = (uint32)y << 16, bot = (uint32)y1 << 16;
+        *hdr = (uint32_t)words << 24 | ((uintptr_t)p & 0xFFFFFF);
+        hdr  = p++;
+        *p++ = 0x2D000000; // textured quad, raw texels, opaque
+        *p++ = top | (uint32)x;
+        *p++ = (uint32)PS1_TINT_SCRATCH_Y << 22 | (uint32)y << 8 | u0; // CLUT (0, scratch row)
+        *p++ = top | xr;
+        *p++ = ((uint32)x >> 6 | by >> 4) << 16 | (uint32)y << 8 | u1; // texpage: the drawn buffer, 4-bit
+        *p++ = bot | (uint32)x;
+        *p++ = (uint32)y1 << 8 | u0;
+        *p++ = bot | xr;
+        *p++ = (uint32)y1 << 8 | u1;
+        words = 9;
+        x += n;
     }
+    PS1ChainSpanEnd(hdr, words, p);
     g_ps1UnmaskedRects = g_ps1UnmaskedRects + 1;
+    // The length this function had when it drew row by row: 184 bytes less moved every function after it, and the frames
+    // of SPZ1 without a window took 348 hblanks instead of 328 on DuckStation (the 4 KB I-cache; docs/perf/82 §8)
+    __asm__ volatile(".space 184");
 }
 
 // One flat rectangle (already clipped)
