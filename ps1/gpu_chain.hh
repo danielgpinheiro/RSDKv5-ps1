@@ -1,7 +1,7 @@
 /*
  * PS1 DMA-chained renderer helpers (psyqo "fragment chaining").
  *
- * Every frame, the engine's draw calls append primitives to a per-parity arena and
+ * Every frame, the engine's draw calls append primitives to the arena (a ring: ps1/chain_ring.hh) and
  * link them into psyqo's DMA chain; psyqo sends the chain after frame() returns
  * (during the next frame), so CPU game logic and GPU drawing overlap.
  *
@@ -30,7 +30,7 @@ class GPU;
 
 #include "gpu_chain_raw.hh"
 
-void PS1ChainBegin(psyqo::GPU &gpu); // start of a frame: select the arena for this parity
+void PS1ChainBegin(psyqo::GPU &gpu); // start of a frame
 // FastFill the next draw buffer. Returns the chained primitive (its colour may still be
 // changed until the frame ends: the chain is sent after frame() returns), or nullptr.
 psyqo::Prim::FastFill *PS1ChainClear(uint8_t r = 0, uint8_t g = 0, uint8_t b = 0);

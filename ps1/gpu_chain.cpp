@@ -15,6 +15,11 @@
 #include <psyqo/primitives/misc.hh>
 
 #include "video.hh" // PS1Hblanks
+#if PS1_CHAIN_CRC
+void PS1ChainCrcReleased(bool all); // ps1/chain_crc.cpp: the sent frame, hashed again before its words are reused
+#define PS1_RING_RELEASED() PS1ChainCrcReleased(false)
+#endif
+#include "chain_ring.hh"
 
 extern "C" void PS1NoteAlloc(void *p, size_t size); // ps1/libc/stdlib.cpp: the init reserve's high-water mark
 
@@ -22,15 +27,25 @@ extern "C" void PS1NoteAlloc(void *p, size_t size); // ps1/libc/stdlib.cpp: the 
 // read-ahead windows (user decision 2026-09-24): released at the start of a load (PS1ChainSuspend), allocated again
 // at its end. Mania (docs/ports/mania/32 3.2): in play the heap has ~52 KB free in one block (GHZ1: the init reserve less what
 // stays allocated after the loads): 3.2 split it into 2 x 25 KB; 3.3b makes it ONE arena of 50 KB: psyqo sends frame
-// N's chain at the flip, before frame N+1 starts, and frame N+1 writes its chain only after its logic, by when the GPU
-// has taken frame N's (a few thousand small primitives: ~30 hblanks). The frame's first write waits for that DMA to be
-// over (arenaReady; g_ps1ChainIdleWaits counts the frames that had to wait). The Title fits in half of the
-// existing allocation, so it alternates halves to build the next chain while DMA still reads the previous half.
+// N's chain at the flip, before frame N+1 starts, so frame N+1's words must not be frame N's while the DMA reads them.
+// 3.3b waited for that DMA at the frame's first write (~40-56 hblanks a frame in SPZ1 / PSZ1 on DuckStation, up to 95);
+// docs/perf/82: the arena is a ring (ps1/chain_ring.hh) and a frame waits only when it catches up with the DMA's words
+// (g_ps1ChainIdleWaits counts the waits). `make CHAINRING=0`: the wait at the first write, for A/B runs.
 #ifndef PS1_CHAIN_ARENA_KB
 #define PS1_CHAIN_ARENA_KB 60 // a measuring build may pass more (EXTRA_CPPFLAGS=-DPS1_CHAIN_ARENA_KB=128, 8 MB link). 7.1: 50 -> 60: GHZ1's
                               // title card over its busy middle (after Blue Spheres) needs 14,302 words (57 KB)
 #endif
 #define PS1_CHAIN_ARENA_WORDS (PS1_CHAIN_ARENA_KB * 1024 / 4)
+// A frame of more words than this gives the next one the whole block, after its DMA (chain_ring.hh next())
+#ifndef PS1_CHAIN_RING
+#define PS1_CHAIN_RING 1
+#endif
+#if !PS1_CHAIN_RING
+extern "C" __attribute__((used)) const uint32_t g_ps1ChainNoRing = 1; // (`make dist` refuses a build with this symbol)
+#define PS1_CHAIN_BIG(words) 0
+#elif !defined PS1_CHAIN_BIG
+#define PS1_CHAIN_BIG(words) ((words) * 2 / 3)
+#endif
 // Every chained fragment is kept <= 14 words (psyqo GPU::c_chainThreshold / 4). psyqo links
 // bigger fragments with bit 23 set so the linked-list DMA stops, then its DMA IRQ reads DMA2
 // MADR to find and send the big node by hand. Real hardware leaves MADR at the failing link,
@@ -45,8 +60,7 @@ extern "C" void PS1NoteAlloc(void *p, size_t size); // ps1/libc/stdlib.cpp: the 
 volatile uint32_t g_ps1ChainOverflow  = 0;
 volatile uint32_t g_ps1ChainHighWater = 0;
 volatile uint32_t g_ps1ChainLastWords = 0;
-volatile uint32_t g_ps1ChainReplayWords = 0;
-volatile uint32_t g_ps1ChainIdleWaits   = 0; // frames whose first write waited for the last frame's DMA
+volatile uint32_t g_ps1ChainIdleWaits   = 0; // waits for the last frame's DMA (one a frame at most)
 volatile uint32_t g_ps1ChainIdleWaitHbl = 0; // hblanks spent in those waits (total)
 
 namespace {
@@ -65,15 +79,7 @@ static_assert(sizeof(psyqo::Prim::VRAMUpload) / 4 + PS1_CLUT_CHUNK / 2 <= PS1_CH
 static_assert(PS1_TILE_BATCH * sizeof(psyqo::Prim::Sprite16x16) / 4 <= PS1_CHAIN_MAX_WORDS, "tile batch too big");
 static_assert(PS1_SPRITE_BATCH * sizeof(psyqo::Prim::Sprite) / 4 <= PS1_CHAIN_MAX_WORDS, "sprite batch too big");
 
-// A copied fragment (PS1ChainReplay): payload <= PS1_CHAIN_MAX_WORDS like every fragment here.
-struct RawFragment {
-    uintptr_t head;
-    uint32_t data[PS1_CHAIN_MAX_WORDS];
-    unsigned words;
-    size_t getActualFragmentSize() const { return words; }
-};
-
-// A replayed fragment of exactly its size: the size field sits before `head` (psyqo's chain() only
+// A fragment of exactly its size: the size field sits before `head` (psyqo's chain() only
 // reads &head and getActualFragmentSize()), so a copy takes 2 + n arena words instead of 16.
 struct VarFragment {
     unsigned words;
@@ -85,9 +91,6 @@ struct VarFragment {
 uint32_t *s_arenaMem = nullptr; // s_arenaMemWords (heap); kept while suspended: lent to the CD windows (docs/ports/mania/32 9.2)
 uint32_t s_arenaMemWords = 0;
 uint32_t s_arenaWords = PS1_CHAIN_ARENA_WORDS; // smaller while an FMV plays (PS1ChainSetArenaWords)
-bool s_waitIdle = false; // DMA may still read the memory selected for this frame
-bool s_splitArena = false;
-bool s_upperHalf = false;
 void (*s_hook)() = nullptr;
 extern uint32_t *s_slot;
 
@@ -98,26 +101,33 @@ inline void runHook() {
         h();
     }
 }
-uint32_t *s_base    = nullptr;
-uint32_t *s_cur     = nullptr;
-uint32_t *s_end     = nullptr;
+PS1ChainRing s_ring = {};
 psyqo::GPU *s_gpu   = nullptr;
 
 // 4.2d: a second block for the frames that fill the arena (the AIZ sea's per-line parallax, the ruby's deformed layers):
 // lent by the engine from STG's tail after a load when the scene has STG to spare (PS1ChainExtraTake, Storage.cpp) and
-// given back before the next load (PS1ChainSuspend). A frame moves on into it once; both are reused by the next frame
-// after the same DMA wait.
+// given back before the next load (PS1ChainSuspend). A frame moves on into it once; the next one then takes
+// the arena from its start, after this one's DMA.
 extern "C" uint32_t *PS1ChainExtraTake(uint32_t *words) __attribute__((weak));
 extern "C" void PS1ChainExtraGive() __attribute__((weak));
-uint32_t *s_extra = nullptr;
-uint32_t s_extraWords = 0;
-bool s_inExtra = false;          // this frame writes in the extra block
-uint32_t s_mainUsed = 0;         // words the frame used in the main arena before it moved on
 volatile uint32_t g_ps1ChainExtraWords  = 0; // the block lent this scene (words; GDB)
 volatile uint32_t g_ps1ChainExtraFrames = 0; // frames that needed it
 volatile uint32_t g_ps1ChainExtraBusy   = 0; // loads begun while this frame's chain used it (must stay 0)
 
-__attribute__((noinline)) void waitForArenaDMA() {
+} // namespace
+
+// Tests of the ring in PCSX-Redux, which draws at once (`make CHAINCRC=1 EXTRA_CPPFLAGS=-DPS1_CHAIN_STRESS=n`, docs/perf/82):
+// 1: the last frame counts as unread until the ring waits for it; 2: every frame starts so that it wraps in its middle
+#if PS1_CHAIN_STRESS == 1
+static bool s_fakeBusy = false;
+bool PS1ChainDmaBusy() { return s_fakeBusy || s_gpu->isChainTransferring(); }
+#else
+bool PS1ChainDmaBusy() { return s_gpu->isChainTransferring(); }
+#endif
+__attribute__((noinline)) void PS1ChainDmaWait() {
+#if PS1_CHAIN_STRESS == 1
+    s_fakeBusy = false;
+#endif
     if (s_gpu->isChainTransferring()) {
         uint32_t t0 = PS1Hblanks();
         s_gpu->waitChainIdle();
@@ -126,25 +136,25 @@ __attribute__((noinline)) void waitForArenaDMA() {
     }
 }
 
-inline bool roomFor(size_t words) {
-    if (s_cur + words <= s_end)
-        return true;
-    if (s_inExtra || !s_extra || words > s_extraWords)
-        return false;
-    if (s_splitArena)
-        waitForArenaDMA(); // The extra block is shared by both halves.
-    s_mainUsed = (uint32_t)(s_cur - s_base);
-    s_cur = s_extra, s_end = s_extra + s_extraWords, s_inExtra = true;
-    g_ps1ChainExtraFrames = g_ps1ChainExtraFrames + 1;
-    return true;
-}
+#if PS1_CHAIN_CRC
+volatile uint32_t g_ps1ChainMaxReserve = 0; // the largest reservation (words): a wrap can leave as many unused
+#endif
 
-// Before writing memory the previous chain might still use, wait for that DMA.
-inline void arenaReady() {
-    if (s_waitIdle) {
-        s_waitIdle = false;
-        waitForArenaDMA();
-    }
+namespace {
+
+// Room for `words` at s_ring.cur (false: the frame is full, or no arena; counted)
+__attribute__((noinline)) bool roomSlow(size_t words) {
+    if (s_ring.more(words))
+        return true;
+    g_ps1ChainOverflow = g_ps1ChainOverflow + 1;
+    return false;
+}
+inline bool roomFor(size_t words) {
+#if PS1_CHAIN_CRC
+    if (words > g_ps1ChainMaxReserve)
+        g_ps1ChainMaxReserve = words;
+#endif
+    return s_ring.cur + words <= s_ring.end || roomSlow(words);
 }
 TileBatch *s_batch  = nullptr; // open tile batch (not yet chained)
 SpriteBatch *s_sbatch = nullptr; // open sprite batch (not yet chained); at most one batch is open
@@ -152,13 +162,10 @@ uint16_t s_lastTPage = 0xFFFF;  // raw TPageAttr of the last chained TPage (0xFF
 bool s_tpageValid    = false;
 
 VarFragment *allocVar(unsigned n) {
-    arenaReady();
-    if (!s_cur || !roomFor(2 + n)) {
-        g_ps1ChainOverflow = g_ps1ChainOverflow + 1;
+    if (!roomFor(2 + n))
         return nullptr;
-    }
-    auto *f = reinterpret_cast<VarFragment *>(s_cur);
-    s_cur += 2 + n;
+    auto *f = reinterpret_cast<VarFragment *>(s_ring.cur);
+    s_ring.cur += 2 + n;
     f->words = n;
     return f;
 }
@@ -166,13 +173,10 @@ VarFragment *allocVar(unsigned n) {
 template <typename T>
 T *allocRaw() {
     size_t words = (sizeof(T) + 3) / 4;
-    arenaReady();
-    if (!s_cur || !roomFor(words)) {
-        g_ps1ChainOverflow = g_ps1ChainOverflow + 1;
+    if (!roomFor(words))
         return nullptr;
-    }
-    T *p = reinterpret_cast<T *>(s_cur);
-    s_cur += words;
+    T *p = reinterpret_cast<T *>(s_ring.cur);
+    s_ring.cur += words;
     return p;
 }
 
@@ -206,49 +210,56 @@ volatile uint32_t g_ps1ChainArenaFail = 0; // frames without an arena (heap full
 volatile uint32_t g_ps1ChainSuspends  = 0; // arenas released for a load
 static bool s_suspended = false;
 
-static void beginChain(psyqo::GPU &gpu, bool splitArena) {
+static void beginChain(psyqo::GPU &gpu) {
     s_gpu = &gpu;
     if (s_arenaMem && s_arenaMemWords != s_arenaWords && !s_suspended) { // (an FMV's smaller arena: PS1ChainSetArenaWords)
         gpu.waitChainIdle();
+#if PS1_CHAIN_CRC
+        PS1ChainCrcReleased(true);
+#endif
         psyqo_free(s_arenaMem);
         s_arenaMem = nullptr;
+        s_ring.clear();
     }
     if (!s_arenaMem && !s_suspended) {
         s_arenaMem      = (uint32_t *)psyqo_malloc(s_arenaWords * 4);
         s_arenaMemWords = s_arenaMem ? s_arenaWords : 0;
         PS1NoteAlloc(s_arenaMem, s_arenaWords * 4); // docs/ports/mania/32 4.2a: the heap headroom counter missed the arena
     }
+    s_batch  = nullptr;
+    s_sbatch = nullptr;
     if (!s_arenaMem) {
         g_ps1ChainArenaFail = g_ps1ChainArenaFail + 1;
-        s_base = s_cur = s_end = nullptr;
-        s_batch  = nullptr;
-        s_sbatch = nullptr;
+        s_ring.clear();
         return;
     }
-    // Entering or leaving split mode can overlap the previous chain's allocation.
-    const bool alternating = splitArena && s_splitArena;
-    const uint32_t words = splitArena ? s_arenaWords / 2 : s_arenaWords;
-    s_upperHalf  = alternating && !s_upperHalf;
-    s_splitArena = splitArena;
-    s_base       = s_arenaMem + (s_upperHalf ? words : 0);
-    s_waitIdle   = !alternating;
-    s_cur        = s_base;
-    s_end        = s_base + words;
-    s_inExtra    = false;
-    s_mainUsed   = 0;
-    s_batch      = nullptr;
-    s_sbatch     = nullptr;
+    if (s_ring.base) {
+        s_ring.next(PS1_CHAIN_BIG(s_arenaMemWords));
+#if PS1_CHAIN_STRESS == 1
+        s_fakeBusy = true;
+#elif PS1_CHAIN_STRESS == 2
+        static uint32_t s_n = 0;
+        PS1ChainDmaWait();
+        s_ring.idle();
+        s_ring.start = s_ring.piece = s_ring.cur = s_ring.top - (s_n = s_n * 5 + 97) % (g_ps1ChainLastWords + 1) % s_arenaMemWords;
+        s_ring.setEnd();
+#endif
+    }
+    else {
+        s_ring.reset(s_arenaMem, s_arenaMemWords);
+    }
     s_tpageValid = false;
     s_hook       = nullptr;
     s_slot       = nullptr;
-    g_ps1ChainReplayWords = 0;
 }
 
-void PS1ChainBegin(psyqo::GPU &gpu) { beginChain(gpu, false); }
+void PS1ChainBegin(psyqo::GPU &gpu) { beginChain(gpu); }
 
 void PS1ChainEnd() {
     flushBatch();
-    uint32_t used = s_inExtra ? s_mainUsed + (uint32_t)(s_cur - s_extra) : (uint32_t)(s_cur - s_base);
+    uint32_t used = s_ring.used();
+    if (s_ring.inExtra)
+        g_ps1ChainExtraFrames = g_ps1ChainExtraFrames + 1;
     g_ps1ChainLastWords = used;
     if (used > g_ps1ChainHighWater)
         g_ps1ChainHighWater = used;
@@ -258,26 +269,28 @@ void PS1ChainSuspend() {
     // 4.2d: the lent block always goes back before a load (its records and staging use STG's tail), even when the
     // arena stays (this frame chained its clear / CLUTs first: the usual case), once the last chain's DMA is over.
     // A frame already writing in it (a load after the frame drew that much) would lose it: counted, must stay 0
-    if (s_extra) {
-        if (s_inExtra) {
+    if (s_ring.extra) {
+        if (s_ring.inExtra) {
             g_ps1ChainExtraBusy = g_ps1ChainExtraBusy + 1;
         }
         else {
             PS1GpuImmediate();
+            s_ring.idle();
             if (PS1ChainExtraGive)
                 PS1ChainExtraGive();
-            s_extra = nullptr, s_extraWords = 0, g_ps1ChainExtraWords = 0;
+            s_ring.extra = nullptr, s_ring.extraWords = 0, g_ps1ChainExtraWords = 0;
         }
     }
     if (!s_arenaMem || s_suspended)
         return;
     flushBatch();
-    if (s_cur != s_base || s_inExtra) // this frame already chained something psyqo points at: keep the arenas
+    if (s_ring.wrote()) // this frame already chained something psyqo points at: keep the arenas
         return;
     PS1GpuImmediate(); // the previous frame's chain may still be DMA'd from the arena
     // docs/ports/mania/32 9.2: the arena is lent to the load's CD read-ahead windows (PS1ChainLent), not freed: freed, small
     // allocations of the load (FILEs) landed between the windows in its hole and it could not come back (no chain)
-    s_base = s_cur = s_end = nullptr;
+    s_ring.idle();
+    s_ring.clear();
     s_suspended = true;
     g_ps1ChainSuspends = g_ps1ChainSuspends + 1;
 }
@@ -293,11 +306,11 @@ uint8_t *PS1ChainLent(uint32_t *bytes) {
 void PS1ChainSetArenaWords(uint32_t words) { s_arenaWords = words ? words : PS1_CHAIN_ARENA_WORDS; }
 
 void PS1ChainResume() {
-    if (!s_extra && PS1ChainExtraTake) { // 4.2d: a second block when the loaded scene leaves STG to spare (every load)
+    if (!s_ring.extra && PS1ChainExtraTake) { // 4.2d: a second block when the loaded scene leaves STG to spare (every load)
         uint32_t words = 0;
-        s_extra = PS1ChainExtraTake(&words);
-        s_extraWords = s_extra ? words : 0;
-        g_ps1ChainExtraWords = s_extraWords;
+        s_ring.extra = PS1ChainExtraTake(&words);
+        s_ring.extraWords = s_ring.extra ? words : 0;
+        g_ps1ChainExtraWords = s_ring.extraWords;
     }
     if (!s_suspended)
         return;
@@ -308,7 +321,7 @@ void PS1ChainResume() {
 
 // The psyqo-free wrappers (gpu_chain_raw.hh)
 extern psyqo::GPU *g_ps1GPU;
-void PS1ChainBeginFrame(bool splitArena) { beginChain(*g_ps1GPU, splitArena); }
+void PS1ChainBeginFrame() { beginChain(*g_ps1GPU); }
 void *PS1ChainClearRGB(uint8_t r, uint8_t g, uint8_t b) { return PS1ChainClear(r, g, b); }
 void PS1ChainClearSetRGB(void *clear, uint8_t r, uint8_t g, uint8_t b) {
     if (clear)
@@ -431,14 +444,14 @@ bool g_ps1ChainSkipPrims = false;
 // batch is closed first, then the wait a first arena write does (the last frame's DMA may still read the list's nodes,
 // which the overlay rewrites only after this). false: no arena this frame (nothing else is drawn either).
 bool PS1ChainStaticBegin() {
-    if (g_ps1ChainSkipPrims || !s_cur)
+    if (g_ps1ChainSkipPrims || !s_ring.cur)
         return false;
     runHook();
     flushBatch();
-    arenaReady();
+    PS1ChainDmaWait(); // (its words are outside the ring)
     return true;
 }
-uint32_t PS1ChainExtraBytes() { return s_extraWords * 4; } // the block STG lends the chain this scene (4.2d)
+uint32_t PS1ChainExtraBytes() { return s_ring.extraWords * 4; } // the block STG lends the chain this scene (4.2d)
 #endif
 
 void PS1ChainSprite16(const psyqo::Prim::Sprite16x16 &s) {
@@ -589,12 +602,14 @@ uint32_t *PS1ChainDetachedBegin(int maxWords) {
     if (maxWords <= 0)
         return nullptr;
     flushBatch();
-    arenaReady();
-    if (!s_cur || !roomFor(maxWords)) {
-        g_ps1ChainOverflow = g_ps1ChainOverflow + 1;
+    if (!roomFor(maxWords))
         return nullptr;
-    }
-    return s_cur;
+    return s_ring.cur;
+}
+
+uint32_t *PS1ChainDetachedMore(uint32_t *end, int maxWords) {
+    s_ring.cur = end;
+    return PS1ChainDetachedBegin(maxWords);
 }
 
 bool PS1ChainSplice(uint32_t *first, uint32_t *lastHeader, int lastWords, uint32_t *end) {
@@ -604,7 +619,7 @@ bool PS1ChainSplice(uint32_t *first, uint32_t *lastHeader, int lastWords, uint32
     // the slot's header was written when the next fragment was chained (psyqo: its size, 0, and that address)
     *lastHeader = (uint32_t)lastWords << 24 | (*slot & 0xFFFFFF);
     *slot       = (uint32_t)((uintptr_t)first & 0xFFFFFF);
-    s_cur       = end;
+    s_ring.cur  = end;
     s_slot      = nullptr; // one splice a slot
     return true;
 }
@@ -615,13 +630,10 @@ uint32_t *PS1ChainSpanBegin(int maxWords) {
         return nullptr;
     runHook();
     flushBatch();
-    arenaReady();
-    if (!s_cur || !roomFor(maxWords)) {
-        g_ps1ChainOverflow = g_ps1ChainOverflow + 1;
+    if (!roomFor(maxWords))
         return nullptr;
-    }
-    s_span = s_cur;
-    return s_cur;
+    s_span = s_ring.cur;
+    return s_ring.cur;
 }
 
 void PS1ChainSpanEnd(uint32_t *lastHeader, int lastWords, uint32_t *end) {
@@ -631,7 +643,7 @@ void PS1ChainSpanEnd(uint32_t *lastHeader, int lastWords, uint32_t *end) {
     }
     s_spanLastWords = lastWords;
     s_gpu->chain(reinterpret_cast<SpanFrag *>(s_span), reinterpret_cast<SpanFrag *>(lastHeader));
-    s_cur        = end;
+    s_ring.cur   = end;
     s_span       = nullptr;
     s_tpageValid = false;
 }
@@ -642,19 +654,16 @@ uint32_t *PS1ChainAlloc(int words) {
         return nullptr;
     runHook();
     flushBatch();
-    arenaReady();
-    if (!s_cur || !roomFor(words)) {
-        g_ps1ChainOverflow = g_ps1ChainOverflow + 1;
+    if (!roomFor(words))
         return nullptr;
-    }
-    uint32_t *p = s_cur;
-    s_cur += words;
+    uint32_t *p = s_ring.cur;
+    s_ring.cur += words;
     return p;
 }
 // the words from `end` on, of the last PS1ChainAlloc, back (nothing reserved since)
 void PS1ChainAllocTrim(uint32_t *end) {
-    if (end && end < s_cur && end >= s_base)
-        s_cur = end;
+    if (end && end < s_ring.cur && end >= s_ring.piece) // (after a wrap or a move `end` may be in the part before: kept)
+        s_ring.cur = end;
 }
 // a list of nodes in reserved words into the chain: first's header starts it, last (lastWords words) ends it
 void PS1ChainLinkList(uint32_t *first, uint32_t *last, int lastWords) {
@@ -679,14 +688,11 @@ uint32_t *PS1ChainBulkBegin(int n, int wpp) {
         return nullptr;
     runHook();
     flushBatch();
-    arenaReady();
-    if (!s_cur || !roomFor(n * (wpp + 1))) {
-        g_ps1ChainOverflow = g_ps1ChainOverflow + 1;
+    if (!roomFor(n * (wpp + 1)))
         return nullptr;
-    }
-    s_bulk    = s_cur;
+    s_bulk    = s_ring.cur;
     s_bulkWpp = wpp;
-    return s_cur + 1;
+    return s_ring.cur + 1;
 }
 
 void PS1ChainBulkEnd(int used) {
@@ -699,7 +705,7 @@ void PS1ChainBulkEnd(int used) {
     for (int k = 0; k < used - 1; ++k, h += stride) // DMA linked-list headers: size << 24 | next packet address
         *h = size | (reinterpret_cast<uintptr_t>(h + stride) & 0xffffff);
     s_gpu->chain(reinterpret_cast<BulkFrag *>(s_bulk), reinterpret_cast<BulkFrag *>(h));
-    s_cur        = s_bulk + used * stride;
+    s_ring.cur   = s_bulk + used * stride;
     s_bulk       = nullptr;
     s_tpageValid = false;
 }
@@ -748,101 +754,6 @@ void PS1ChainQuad(const psyqo::Prim::TexturedQuad &q) {
         return;
     chainSimple(q);
     s_tpageValid = false; // a textured polygon's texpage attribute changes the GPU draw mode
-}
-
-uint32_t *PS1ChainMark() {
-    flushBatch();
-    return s_cur;
-}
-
-int PS1ChainReplay(uint32_t *from, uint32_t *to) {
-    flushBatch();
-    int words = 0;
-    uint32_t *p = from;
-    for (int guard = 0; p && p != to && p >= s_base && p < s_end && guard < 4096; ++guard) {
-        uint32_t head = *p;
-        unsigned n    = head >> 24;
-        uint32_t *next = reinterpret_cast<uint32_t *>(0x80000000u | (head & 0xffffff));
-        if (n && n <= PS1_CHAIN_MAX_WORDS && (p[1] >> 24) != 0xA0) { // skip CPU->VRAM uploads (CLUT rows)
-            auto *f = allocVar(n);
-            if (!f)
-                break;
-            memcpy(f->data, p + 1, n * 4);
-            s_gpu->chain(*f);
-            words += n + 1;
-        }
-        p = next;
-    }
-    g_ps1ChainReplayWords = g_ps1ChainReplayWords + words;
-    s_tpageValid = false;
-    return words;
-}
-
-// Screen Y extent of the GP0 packets in n words (psx-spx "GPU Render Polygon / Rectangle Commands").
-// Returns false when the words hold no drawing packet (state commands only): always replayed.
-static bool packetsYRange(const uint32_t *w, unsigned n, int &ymin, int &ymax) {
-    bool drawn = false;
-    ymin = 0x7FFF, ymax = -0x8000;
-    auto yOf = [](uint32_t xy) { return (int)(int16_t)(xy >> 16); };
-    unsigned i = 0;
-    while (i < n) {
-        uint32_t cmd = w[i] >> 24;
-        if (cmd >= 0x20 && cmd < 0x40) { // polygon: 3/4 vertices, [color], xy, [uv]
-            bool quad = cmd & 0x08, tex = cmd & 0x04, gouraud = cmd & 0x10;
-            unsigned verts = quad ? 4 : 3, k = i + 1;
-            for (unsigned v = 0; v < verts && k < n; ++v) {
-                if (v && gouraud)
-                    ++k; // vertex colour
-                int y = yOf(w[k++]);
-                ymin = y < ymin ? y : ymin;
-                ymax = y > ymax ? y : ymax;
-                if (tex)
-                    ++k;
-            }
-            drawn = true;
-            i = k;
-        } else if (cmd >= 0x60 && cmd < 0x80) { // rectangle: color, xy, [uv], [wh]
-            bool tex = cmd & 0x04;
-            unsigned size = (cmd >> 3) & 3, k = i + 1;
-            int y = yOf(w[k++]);
-            if (tex)
-                ++k;
-            int h = size == 0 ? (k < n ? (int)(w[k++] >> 16) : 0) : size == 1 ? 1 : size == 2 ? 8 : 16;
-            ymin = y < ymin ? y : ymin;
-            ymax = y + h - 1 > ymax ? y + h - 1 : ymax;
-            drawn = true;
-            i = k;
-        } else {
-            return drawn ? true : false; // state / other packets end the scan (kept)
-        }
-    }
-    return drawn;
-}
-
-int PS1ChainReplayLines(uint32_t *from, uint32_t *to, int y0, int y1) {
-    flushBatch();
-    int words = 0;
-    uint32_t *p = from;
-    for (int guard = 0; p && p != to && p >= s_base && p < s_end && guard < 4096; ++guard) {
-        uint32_t head = *p;
-        unsigned n    = head >> 24;
-        uint32_t *next = reinterpret_cast<uint32_t *>(0x80000000u | (head & 0xffffff));
-        int ymin, ymax;
-        bool keep = n && n <= PS1_CHAIN_MAX_WORDS && (p[1] >> 24) != 0xA0 // not a CPU->VRAM upload (CLUT rows)
-                    && (!packetsYRange(p + 1, n, ymin, ymax) || (ymax >= y0 && ymin < y1));
-        if (keep) {
-            auto *f = allocVar(n);
-            if (!f)
-                break;
-            memcpy(f->data, p + 1, n * 4);
-            s_gpu->chain(*f);
-            words += n + 1;
-        }
-        p = next;
-    }
-    g_ps1ChainReplayWords = g_ps1ChainReplayWords + words;
-    s_tpageValid = false;
-    return words;
 }
 
 static int16_t chainBufferY() { // the buffer this frame's chain draws into (psyqo getNextScissor)

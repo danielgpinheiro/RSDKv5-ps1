@@ -159,8 +159,11 @@ before `target remote`, `set architecture mips:3000`).
   hitbox sets (frame block trimmed); a group swap stages in STG's tail, else TMP.
 - **Golden rule**: no runtime asset decoding; converters decode their output back and compare.
 - Per-frame drawing is **DMA-chained** (`ps1/gpu_chain.hh`); fragments ≤ 14 words; immediate VRAM writes
-  go to the other buffer (`../docs/29` §3). Clip primitives beyond the GPU limits. **One 60 KB arena** (3.3b; 50 → 60 KB in 7.1): a
-  frame's first write waits for the last chain's DMA (`g_ps1ChainIdleWaits`); watch `g_ps1ChainHighWater` / overflow.
+  go to the other buffer (`../docs/29` §3). Clip primitives beyond the GPU limits. **One 60 KB arena, a
+  ring** (`ps1/chain_ring.hh`, `../docs/perf/82`): a frame starts where the last one ended and waits for the last
+  chain's DMA only when it catches up with it (`g_ps1ChainIdleWaits`, DuckStation only: PCSX-Redux draws at once); a
+  wrap wastes up to one reservation, so reserve ≤ 512 words at a time; a reservation may lie anywhere (never assume two
+  follow each other). `make CHAINRING=0`: the old wait, for A/B runs. Watch `g_ps1ChainHighWater` / overflow.
 - Tile layers (`RSDK/Scene/PS1/PS1Layers.cpp`, `../docs/32` 3.3b): bands written straight into the arena, bands of one
   tile row from a scratchpad column table, one-colour runs as rectangles (mask bit set: exact pixels). The `.ptl` is
   PTL2: tiles + one-colour line tables + H-flipped copies for per-line rows; `SetTile` / `DrawAniTile` on their tiles

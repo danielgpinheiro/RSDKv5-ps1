@@ -22,6 +22,7 @@ if [ -n "$(cat build/gen/dbgovl.txt 2>/dev/null)" ] || mipsel-none-elf-nm rsdkv5
   echo "a DEBUG_OVERLAY= build: run make first"; exit 1; fi
 if mipsel-none-elf-nm rsdkv5.elf | grep -q PS1MusicStream; then echo "a STREAM_MUSIC= build: run make first"; exit 1; fi
 if mipsel-none-elf-nm rsdkv5.elf | grep -q g_ps1ChainCrc; then echo "a CHAINCRC= build: run make first"; exit 1; fi
+if mipsel-none-elf-nm rsdkv5.elf | grep -q g_ps1ChainNoRing; then echo "a CHAINRING=0 build: run make first"; exit 1; fi
 if [ "$(od -An -tx4 -j48 -N4 rsdkv5.ps-exe | tr -d ' ')" != "801fff00" ]; then echo "rsdkv5.ps-exe's stack is not the 2 MB one: run make first"; exit 1; fi
 # (the Dreamcast tree sits beside PS1/: three levels up from ports/RSDKv5-ps1 since the 2026-10-26 reorganisation, two before)
 OPTSRC=${DC_MESH_OPT_SRC:-$( [ -f ../../../Dreamcast/mania-mesh-optimizer/CMakeLists.txt ] && echo ../../../Dreamcast/mania-mesh-optimizer || echo ../../Dreamcast/mania-mesh-optimizer)}

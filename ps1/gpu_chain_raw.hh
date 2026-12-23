@@ -9,7 +9,7 @@
 
 // Frame control without psyqo types: PS1ChainBegin(*g_ps1GPU); a FastFill of the next draw buffer (its colour may
 // still change until the frame ends: PS1ChainClearSetRGB); a raw GPU texpage attribute.
-void PS1ChainBeginFrame(bool splitArena);
+void PS1ChainBeginFrame();
 void *PS1ChainClearRGB(uint8_t r, uint8_t g, uint8_t b);
 void PS1ChainClearSetRGB(void *clear, uint8_t r, uint8_t g, uint8_t b);
 void PS1ChainTPageRaw(uint16_t attr);
@@ -79,17 +79,10 @@ void PS1ChainSpanEnd(uint32_t *lastHeader, int lastWords, uint32_t *end);
 bool PS1ChainSlot();     // false: no arena
 bool PS1ChainHasSlot();  // this frame has a slot not spliced into yet
 uint32_t *PS1ChainDetachedBegin(int maxWords);
+uint32_t *PS1ChainDetachedMore(uint32_t *end, int maxWords); // words up to `end` kept, more reserved (they may lie elsewhere)
 bool PS1ChainSplice(uint32_t *first, uint32_t *lastHeader, int lastWords, uint32_t *end);
 extern volatile uint32_t g_ps1VramGen; // counts immediate GPU operations (VRAM changed outside the chains)
 
-// Replay (phase 3c partial tint): PS1ChainMark() closes the open batch and returns the arena
-// position of the next fragment; PS1ChainReplay(from, to) re-chains copies of the fragments
-// linked from `from` up to (not including) `to`, skipping CPU->VRAM uploads. Returns words used.
-uint32_t *PS1ChainMark();
-int PS1ChainReplay(uint32_t *from, uint32_t *to);
-// Same, keeping only fragments whose primitives touch screen lines [y0, y1) (state-only fragments
-// always): per-line palette-bank regions (Sonic 2's ps1/render.cpp; here 3.5) replay just what they need.
-int PS1ChainReplayLines(uint32_t *from, uint32_t *to, int y0, int y1);
 // Drawing area (GP0 E3h/E4h) in screen coordinates of the buffer this frame draws into;
 // Reset restores the whole 320x240 buffer. Mask control = GP0 E6h (psx-spx "Mask Bit Setting").
 void PS1ChainDrawArea(int x0, int y0, int x1, int y1);
@@ -109,7 +102,6 @@ void PS1ChainRunHook();
 extern volatile uint32_t g_ps1ChainOverflow;  // primitives dropped because the arena was full
 extern volatile uint32_t g_ps1ChainHighWater; // max arena words used in one frame
 extern volatile uint32_t g_ps1ChainLastWords; // arena words used by the last frame
-extern volatile uint32_t g_ps1ChainReplayWords; // words re-chained by PS1ChainReplay this frame
 // Verification aid: while true, Sprite16/Sprite/Quad/Rect are dropped (CLUT uploads, clears
 // and texpages still go through). Drawing.cpp sets it around object lists for layers-only frames.
 extern bool g_ps1ChainSkipPrims;

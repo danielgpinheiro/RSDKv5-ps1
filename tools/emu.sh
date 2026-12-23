@@ -84,6 +84,8 @@ m = re.search(r'^\[MemoryCards\]\n((?:(?!\[).*\n)*)', s, re.M)
 body = [l for l in m.group(1).splitlines() if not l.startswith(('Card1Type', 'Card1Path'))]
 body = (['Card1Type = Shared', 'Card1Path = ' + card] if card else ['Card1Type = NonPersistent']) + body
 s = s[:m.start(1)] + '\n'.join(body) + '\n' + s[m.end(1):]
+# 2026-12-22: no host controller during a run (as PCSX-Redux's PadType below): one in use in another app moved Sonic
+s = re.sub(r'(?ms)^(\[InputSources\]\n(?:(?!\[).*?\n)*?SDL = )true', r'\1false', s, count=1)
 open(p, 'w').write(s)
 PYEOF
     # (user 2026-10-09: test runs are silent; the settings come back after the run)

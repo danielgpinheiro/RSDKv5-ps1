@@ -161,6 +161,11 @@ endif
 ifneq ($(CHAINCRC),)
 CPPFLAGS += -DPS1_CHAIN_CRC=1
 endif
+# `make CHAINRING=0` (docs/perf/82): every frame waits for the last one's DMA at its first write, as before the ring
+# (ps1/chain_ring.hh): the A/B side of its measurements. `make dist` refuses it.
+ifeq ($(CHAINRING),0)
+CPPFLAGS += -DPS1_CHAIN_RING=0
+endif
 # docs/32 9f (UFO 60 fps plan, step C): the UFO stages' detail cuts, each its own switch (off: the stock look)
 #   UFO_FLOOR_NEAR=1  the floor's real tiles to 12 rows (24), the rest from the minimap; ON by default
 #   UFO_LOWPOLY=1     the 3D models drawn with their distance LOD at any size (the characters ~1/2, the UFO 0.4); ON by
@@ -270,7 +275,9 @@ $(call ps1_stamp,ram,$(MEASURE_RAM),$(PS1_RAM_OBJS))
 $(call ps1_stamp,profile,$(PROFILE),$(PS1_PROFILE_OBJS))
 $(call ps1_stamp,sample,$(SAMPLE),$(PS1_SAMPLE_OBJS))
 $(call ps1_stamp,perfhud,$(PERF_HUD),$(PS1_HUD_OBJS))
-$(call ps1_stamp,chaincrc,$(CHAINCRC),RSDKv5/RSDK/Graphics/Drawing.o ps1/chain_crc.o)
+$(call ps1_stamp,chaincrc,$(CHAINCRC),RSDKv5/RSDK/Graphics/Drawing.o ps1/chain_crc.o ps1/gpu_chain.o)
+$(call ps1_stamp,chainring,$(if $(filter 0,$(CHAINRING)),0),ps1/gpu_chain.o)
+ps1/gpu_chain.o: build/gen/chaincrc.txt build/gen/chainring.txt
 $(call ps1_stamp,dbgovl,$(DEBUG_OVERLAY),$(PS1_OVL_OBJS))
 $(call ps1_stamp,ufocut,$(UFO_CUTS),$(PS1_UFOCUT_OBJS))
 # FLOOR_DEBUG=1 changes the resident counters' object and the floor's overlay object: a switch-on build followed by a
@@ -451,6 +458,7 @@ dist:
 	@if [ -n "$$(cat build/gen/dbgovl.txt 2>/dev/null)" ] || mipsel-none-elf-nm rsdkv5.elf | grep -q g_ps1DbgVisible; then echo "dist: a DEBUG_OVERLAY= build"; exit 1; fi
 	@if mipsel-none-elf-nm rsdkv5.elf | grep -q PS1MusicStream; then echo "dist: a STREAM_MUSIC= build"; exit 1; fi
 	@if mipsel-none-elf-nm rsdkv5.elf | grep -q g_ps1ChainCrc; then echo "dist: a CHAINCRC= build"; exit 1; fi
+	@if mipsel-none-elf-nm rsdkv5.elf | grep -q g_ps1ChainNoRing; then echo "dist: a CHAINRING=0 build"; exit 1; fi
 	@if ! mipsel-none-elf-nm rsdkv5.elf | grep -q g_ps1InitDone; then echo "dist: rsdkv5.ps-exe is not the game (PLATFORM_TEST?)"; exit 1; fi
 	@# the DEVMENU debug build (8 MB): its stamp, its marker symbol and the EXE header's stack pointer, each on its own
 	@if [ -n "$$(cat build/gen/devmenu.txt 2>/dev/null)" ]; then echo "dist: a DEVMENU= build"; exit 1; fi

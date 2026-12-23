@@ -1101,18 +1101,20 @@ void RSDK::PS1PaletteRow0Restore()
 
 // A FillScreen in a frame whose head uploaded only the changed CLUTs: every CLUT, from the same copy, linked in at the
 // frame's slot (before the draws) and recorded, so the fade rewrites them with the rest
+#define PS1_SPLICE_RESERVE 512
 void PS1ClutSpliceFull()
 {
     const PS1TileClut *cl  = PS1TileCluts();
     const PS1AtlasClut *ac = PS1AtlasCluts();
     int32 nt = cl ? PS1TileClutCount() : 0, na = ac ? PS1AtlasClutCount() : 0;
-    int32 words = (nt + na) * 12 + (256 / PS1_CLUT_CHUNK_HW + 1) * (4 + PS1_CLUT_CHUNK_HW / 2);
-    uint32_t *first = PS1ChainHasSlot() ? PS1ChainDetachedBegin(words) : NULL;
+    // docs/perf/82: PS1_SPLICE_RESERVE words at a time (a ring's wrap leaves up to one reservation unused)
+    uint32_t *first = PS1ChainHasSlot() ? PS1ChainDetachedBegin(PS1_SPLICE_RESERVE) : NULL;
     if (!first) {
         s_fadeRecsLost = true;
         return;
     }
-    uint32_t *w = first, *hdr = NULL;
+    const int32 recs = s_clutRecCount;
+    uint32_t *w = first, *end = first + PS1_SPLICE_RESERVE, *hdr = NULL;
     int32 hdrWords = 0;
     for (int32 c = -1; c < nt + na; ++c) { // -1: the bank's 256 entries
         uint16 row[16];
@@ -1125,6 +1127,14 @@ void PS1ClutSpliceFull()
         }
         for (int32 off = 0; off < n; off += PS1_CLUT_CHUNK_HW) {
             int32 k = n - off < PS1_CLUT_CHUNK_HW ? n - off : PS1_CLUT_CHUNK_HW;
+            if (w + 4 + PS1_CLUT_CHUNK_HW / 2 > end) {
+                w = PS1ChainDetachedMore(w, PS1_SPLICE_RESERVE), end = w + PS1_SPLICE_RESERVE;
+                if (!w) { // full: nothing spliced, the frame's own CLUTs stay
+                    s_clutRecCount = recs;
+                    s_fadeRecsLost = true;
+                    return;
+                }
+            }
             if (hdr)
                 *hdr = (uint32_t)hdrWords << 24 | ((uintptr_t)w & 0xFFFFFF);
             hdr      = w;
