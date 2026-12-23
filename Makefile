@@ -83,6 +83,7 @@ ps1/overlay.cpp \
 ps1/vram.cpp \
 ps1/stack.cpp \
 ps1/pad.cpp \
+ps1/no_cdda.cpp \
 
 # `make DEVMENU=1` (docs/ports/mania/32 "Stage Select dev menu"): the engine's dev menu, its stage select only, opened with
 # Select, on an 8 MB link (run it with the emulator's 8 MB RAM option on; a console showing 2 MB stops at a red screen).

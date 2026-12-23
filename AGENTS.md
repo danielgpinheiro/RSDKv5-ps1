@@ -197,7 +197,7 @@ asks (or per verified step while the user is away).
 - Verified in the stock PCSX-Redux (`EMU=redux`; DuckStation too when free) with evidence; GHZ1 scripted run identical to
   `tools/play/ghz1_run.ref.txt`; guards 0.
 - After resident code / BSS growth: boot FBZ2 at 2 MB (`BOOT=1,7`, or `tools/play/boss/runrec.sh pcsx fbz2`) and
-  record STG used / limit (room 9,172 B since `72ca5593`); `mipsel-none-elf-size rsdkv5.elf` before / after.
+  record STG used / limit (room 11,068 B since MA-232, 2026-12-23); `mipsel-none-elf-size rsdkv5.elf` before / after.
 - Snapshot cleanup (`f0a83464`): run scripts delete the build snapshot they made (`tools/play/boss/snap.sh -d NAME`);
   `KEEP_SNAP=1` keeps it for `NOBUILD=1` reuse; making a snapshot prunes any older than `SNAP_DAYS` (3) days. Every new
   run script must do the same (228 GB had piled up).
