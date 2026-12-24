@@ -7,7 +7,15 @@
 # [EMU=ds] tools/play_test.sh <a copy with $swX0 / $swStep / $swEnd / $swY set first> OUT.
 set $swK = 0
 set $swActive = 0
-break perfTick if g_ps1PerfFrames >= 300 && (g_ps1PerfFrames % 150 == 0 || g_ps1PerfFrames % 150 == 90)
+# (GDB stops only at the frames g_ps1TestStops asks for: a condition on every frame took minutes on a DuckStation macOS
+# slows down in the background, 2026-12-23)
+tbreak main
+commands
+silent
+set var g_ps1TestStops[0] = 300
+continue
+end
+break ps1TestStop
 commands
 silent
 set $swP = (struct EntityPlayer *)RSDK::objectEntityPtr[0]
@@ -39,6 +47,11 @@ else
   set var g_ps1TestBossWarp = 2
   set var g_ps1TestBossClass = 0xFFF0
   set $swK = $swK + 1
+end
+if g_ps1PerfFrames % 150 == 90
+  set var g_ps1TestStops[0] = g_ps1PerfFrames + 60
+else
+  set var g_ps1TestStops[0] = g_ps1PerfFrames + 90
 end
 continue
 end
