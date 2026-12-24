@@ -454,17 +454,39 @@ struct PS1BandAsmCtx {
     const uint16 *segPool, *rowPool;
     uint32 t;
     uint32 flipCopies; // 9v.10
+    int32 sxEnd;       // P27
 };
 static_assert(offsetof(PS1BandAsmCtx, flipCopies) == 80 && offsetof(PS1BandAsmCtx, chunk) == 16 && offsetof(PS1BandAsmCtx, sx) == 40 && offsetof(PS1BandAsmCtx, flipLive) == 56
-                  && offsetof(PS1BandAsmCtx, segPool) == 68 && offsetof(PS1BandAsmCtx, t) == 76,
+                  && offsetof(PS1BandAsmCtx, segPool) == 68 && offsetof(PS1BandAsmCtx, t) == 76 && offsetof(PS1BandAsmCtx, sxEnd) == 84,
               "ps1/band_fast.s reads PS1BandAsmCtx at these offsets");
 extern "C" int32 PS1BandFastAsm(PS1BandAsmCtx *c);
 
 // 9u: Fast = a whole 16-line tile row on bank 0 (most bands): the piece's command, size and row are constants and the bank
 // lookups go, so the loop keeps its state in registers (the general version reloaded 7 values from the stack a piece)
 // docs/perf/57 P25: skip / sxEnd leave out the band's first `skip` pieces and those at or right of screen x sxEnd (hidden
-// by opaque foreground cells: PS1DrawLayerBasic), in a whole tile row (Fast); a trimmed end takes the C loop, the
-// assembly's ends at the screen's
+// by opaque foreground cells: PS1OcclTrim)
+// P27: the screen's covered cells for the H-scroll layer being drawn (PS1DrawLayerHScroll; NULL: none, or not this layer)
+const PS1OcclRows *s_oc = NULL;
+// The band's visible pieces under `oc`: piece k (screen x sx0 + 16k) overlaps cells a = (sx0 + 16k + fx) >> 4 and a + 1
+// (just a when it starts on a cell's edge), bits a + 1 and a + 2 of the band's rows; a piece every cell of which is opaque
+// is hidden: the hidden ones at the band's two ends are left out (the same pixels: the foreground covers them).
+// False: every piece is hidden
+__attribute__((noinline, optimize("O2"))) bool PS1OcclTrim(const PS1OcclRows *oc, int32 sy, int32 h, int32 x, int32 &skip, int32 &sxEnd)
+{
+    const int32 sx0 = -(x & 15), a = sx0 + oc->fx + TILE_SIZE, n = (PS1_SCREEN_PX - sx0 + 15) >> 4;
+    uint32 m = oc->row[(sy + oc->fy) >> 4] & oc->row[(sy + h - 1 + oc->fy) >> 4];
+    if (a & 15)
+        m &= m >> 1;
+    uint32 vis = ~(m >> (a >> 4)) & ((1u << n) - 1);
+    if (!vis)
+        return false;
+    int32 k = 0, e = n; // (no count-leading-zeros instruction on the R3000: at most 21 steps, usually a few)
+    while (!(vis & 1)) vis >>= 1, ++k;
+    for (uint32 top = 1u << (n - 1 - k); !(vis & top); top >>= 1) --e;
+    skip = k, sxEnd = sx0 + (e << 4);
+    return true;
+}
+
 template <bool Fast>
 __attribute__((optimize("O2"))) void DrawBandIntoT(PS1Emit &e, TileLayer *layer, int32 sy, int32 h, int32 x, int32 ly, uint8 bank,
                                                    int32 skip, int32 sxEnd)
@@ -482,7 +504,7 @@ __attribute__((optimize("O2"))) void DrawBandIntoT(PS1Emit &e, TileLayer *layer,
     int32 ty = ly >> 4, v0 = ly & 15;
     int32 tx = x >> 4, sx = -(x & 15);
     int32 xsize            = layer->xsize;
-    if constexpr (Fast) // (P25: whole tile rows only; a partial row is drawn whole)
+    if (skip)
         for (sx += skip << 4, tx += skip; tx >= xsize;)
             tx -= xsize;
     const uint16 *chunkRow = PS1ChunkRow(layer, (uint32)ty >> 2); // (x wraps at xsize: its columns are all in the index)
@@ -573,12 +595,12 @@ __attribute__((optimize("O2"))) void DrawBandIntoT(PS1Emit &e, TileLayer *layer,
     };
     bool walked = false;
 #if !PS1_BAND_C_ONLY
-    if (Fast && sxEnd >= PS1_SCREEN_PX) {
+    if (Fast) {
         { // 9u.15: the assembly loop (ps1/band_fast.s), the C body for the tiles it hands back (9v.10: also in scenes with
           // flip copies, their flipped tiles handed back: the UFO stages' backgrounds ran the C loop for every tile)
             PS1BandAsmCtx c;
             c.xsize = xsize, c.chunkRow = chunkRow, c.rowSel = rowSel, c.yWord = yWord, c.tileImage = tileImage;
-            c.images = images, c.flipLive = flipLive, c.segPool = ps1SegPool, c.rowPool = ps1RowPool, c.flipCopies = flipAll;
+            c.images = images, c.flipLive = flipLive, c.segPool = ps1SegPool, c.rowPool = ps1RowPool, c.flipCopies = flipAll, c.sxEnd = sxEnd;
             for (;;) {
                 c.w = w, c.lim = lim, c.end = end, c.page = page, c.chunk = chunk, c.sub = sub, c.tx = tx, c.sx = sx;
                 c.pieces = pieces, c.frects = frects;
@@ -594,7 +616,7 @@ __attribute__((optimize("O2"))) void DrawBandIntoT(PS1Emit &e, TileLayer *layer,
         }
     }
 #endif
-    for (; !walked && sx < (Fast ? sxEnd : PS1_SCREEN_PX); sx += TILE_SIZE) {
+    for (; !walked && sx < sxEnd; sx += TILE_SIZE) {
         uint16 t = chunk[sub];
         if (++tx >= xsize) { // wrap: the layer repeats
             tx = 0, sub = 0;
@@ -628,10 +650,13 @@ __attribute__((always_inline)) inline void DrawBandInto(PS1Emit &e, TileLayer *l
 // One band in its own span (a lone band of a tile row, DrawRowBands' fallback)
 void DrawBand(TileLayer *layer, int32 sy, int32 h, int32 x, int32 ly, uint8 bank)
 {
+    int32 skip = 0, sxEnd = PS1_SCREEN_PX;
+    if (s_oc && !PS1OcclTrim(s_oc, sy, h, x, skip, sxEnd))
+        return;
     PS1Emit e;
     EmitOpen(e);
     e.page = 0xFFFFFFFF;
-    DrawBandInto(e, layer, sy, h, x, ly, bank);
+    DrawBandInto(e, layer, sy, h, x, ly, bank, skip, sxEnd);
     EmitClose(e);
 }
 
@@ -654,6 +679,26 @@ __attribute__((optimize("O2"))) void DrawRowBands(TileLayer *layer, PS1Band *ban
     int32 ty            = ly0 >> 4;
     int32 c0            = bands[0].x >> 4;
     int32 dmin = 0, dmax = 0, half = xsize >> 1;
+    struct { int16 sx0, sxEnd; } cut[TILE_SIZE]; // P27: under covered cells, each band's first piece's and last one's end
+    int32 pmax = PS1_BAND_MAX - 3;               // pieces of the widest band (21 columns a band)
+    if (s_oc) {
+        int32 kept = 0, skip, sxEnd;
+        pmax = 0;
+        for (int32 i = 0; i < count; ++i) { // (the bands are the caller's group, done with after this)
+            if (!PS1OcclTrim(s_oc, bands[i].sy, bands[i].h, bands[i].x, skip, sxEnd))
+                continue;
+            const int32 sx0 = (skip << 4) - (bands[i].x & 15), pc = (sxEnd - sx0) >> 4;
+            if (kept != i)
+                bands[kept] = bands[i];
+            bands[kept].x += skip << 4; // (its first visible column; the layer's wrap: the nearest copy below)
+            cut[kept].sx0 = (int16)sx0, cut[kept].sxEnd = (int16)sxEnd;
+            ++kept;
+            pmax = pc > pmax ? pc : pmax;
+        }
+        if (!kept)
+            return;
+        count = kept, c0 = bands[0].x >> 4;
+    }
     for (int32 i = 0; i < count; ++i) {
         int32 d = (bands[i].x >> 4) - c0; // the layer wraps: the nearest copy of the column
         if (d > half)
@@ -666,8 +711,13 @@ __attribute__((optimize("O2"))) void DrawRowBands(TileLayer *layer, PS1Band *ban
         if (d > dmax)
             dmax = d;
     }
-    int32 cols = dmax - dmin + PS1_BAND_MAX - 3; // 21 columns a band
+    int32 cols = dmax - dmin + pmax;
     if (cols > PS1_COL_MAX) {
+        if (s_oc) // (back to the bands' own X; DrawBand cuts them itself)
+            for (int32 i = 0; i < count; ++i) {
+                int32 bx   = bands[i].x - ((cut[i].sx0 + 15) & ~15);
+                bands[i].x = bx;
+            }
         for (int32 i = 0; i < count; ++i) DrawBand(layer, bands[i].sy, bands[i].h, bands[i].x, bands[i].ly, bands[i].bank);
         return;
     }
@@ -743,13 +793,15 @@ __attribute__((optimize("O2"))) void DrawRowBands(TileLayer *layer, PS1Band *ban
     for (int32 b = 0; b < count; ++b) {
         const PS1Band *band = &bands[b];
         int32 h = band->h, v0 = band->ly & 15, sy = band->sy;
-        int32 sx0          = -(band->x & 15);
+        int32 sx0 = -(band->x & 15), sxEnd = PS1_SCREEN_PX;
+        if (s_oc)
+            sx0 = cut[b].sx0, sxEnd = cut[b].sxEnd;
         const PS1Col *c    = &ct->col[band->d - dmin];
         bool full          = h == TILE_SIZE;
         uint32 cmd         = full ? 0x7C808080 : 0x64808080, wh = TILE_SIZE | (uint32)h << 16;
         int32 n            = full ? 3 : 4;
         uint32 yWord       = (uint32)(uint16)sy << 16, vRow = (uint32)v0 << 8;
-        uint32 xyEnd       = yWord + PS1_SCREEN_PX;
+        uint32 xyEnd       = yWord + sxEnd;
         uint32 vFlip1      = (uint32)(15 - 2 * v0) * 256u; // row v0 -> the mirrored row 15 - v0 (mod 2^32)
         // the first piece may start left of the screen (x -15..0); the others at x >= 1, so their position word is
         // yWord + x and steps by 16 (3.3j)
@@ -1603,6 +1655,19 @@ __attribute__((always_inline)) inline void PS1ScanBands(TileLayer *layer, int32 
         groupCount = 0;                                                                                                \
     } while (0)
     for (int32 cy = y1; cy < y2;) {
+        if (s_oc && !nq) { // P27: a cell row covered across the screen: its lines are not even looked at (each line's X is its
+                           // own value, so the bands after it start as they would; a stepped layer's blocks are kept whole)
+            const int32 r = (cy + s_oc->fy) >> 4;
+            const uint32 full = ((1u << (((PS1_SCREEN_PX - 1 + s_oc->fx) >> 4) + 1)) - 1) << 1;
+            if (!(~s_oc->row[r] & full)) {
+                const int32 n = ((r + 1) << 4) - s_oc->fy - cy;
+                cy += n;
+                if constexpr (!Direct)
+                    if (sl)
+                        sl += n;
+                continue;
+            }
+        }
         int32 x, ly;
         if constexpr (Direct) {
             ly = scrollY + cy; // ProcessParallax's rows: scrollY on line 0, then one further per line, wrapping
@@ -1734,6 +1799,13 @@ __attribute__((always_inline)) inline void PS1ScanBands(TileLayer *layer, int32 
 // 48 / 64 / 80, SPZ1 Background 1) moves each band at its speed (MA-226; until then every row took the first line's x,
 // so the bands slid against each other and jumped when the camera's y crossed a band edge)
 const RSDK::PS1OcclRows *(*RSDK::g_ps1OcclFn)(TileLayer *layer, uint32 frame) = NULL; // docs/perf/57 P25 (Scene.hpp)
+bool RSDK::PS1LayerCovered(const TileLayer *layer)
+{
+    if (!g_ps1OcclFn || layer->scanlineCallback || (layer->type != LAYER_HSCROLL && layer->type != LAYER_BASIC))
+        return false;
+    const PS1OcclRows *oc = g_ps1OcclFn((TileLayer *)layer, s_layerFrame);
+    return oc && oc->all;
+}
 __attribute__((optimize("O2"))) void RSDK::PS1DrawLayerBasic(TileLayer *layer)
 {
     int32 y1 = currentScreen->clipBound_Y1, y2 = currentScreen->clipBound_Y2;
@@ -1795,20 +1867,11 @@ __attribute__((optimize("O2"))) void RSDK::PS1DrawLayerBasic(TileLayer *layer)
         }
         int32 skip = 0, sxEnd = PS1_SCREEN_PX;
         if (oc) {
-            // docs/perf/57 P25: piece k (screen x sx0 + 16k) overlaps cells a = (sx0 + 16k + fx) >> 4 and a + 1 (just a when
-            // it starts on a cell's edge), bits a + 1 and a + 2 of the band's rows; a piece every cell of which is opaque
-            // is hidden: the hidden ones at the band's two ends are left out (the same pixels: the foreground covers them)
-            const int32 sx0 = -(rx & 15), a = sx0 + oc->fx + TILE_SIZE, n = (PS1_SCREEN_PX - sx0 + 15) >> 4;
-            uint32 m = oc->row[(cy + oc->fy) >> 4] & oc->row[(cy + h - 1 + oc->fy) >> 4];
-            if (a & 15)
-                m &= m >> 1;
-            const uint32 all = (1u << n) - 1, vis = ~(m >> (a >> 4)) & all;
-            if (!vis) {
+            // docs/perf/57 P25: the band's hidden ends left out (PS1OcclTrim)
+            if (!PS1OcclTrim(oc, cy, h, rx, skip, sxEnd)) {
                 cy += h;
                 continue;
             }
-            skip  = __builtin_ctz(vis);
-            sxEnd = sx0 + ((32 - __builtin_clz(vis)) << 4);
         }
         DrawBandInto(e, layer, cy, h, rx, ly, 0, skip, sxEnd);
         cy += h;
@@ -1860,6 +1923,7 @@ __attribute__((optimize("O2"))) void RSDK::PS1DrawLayerHScroll(TileLayer *layer)
     bool oneBank = s_oneBank;
     const PS1StripFn strip = PS1TileStrip((int32)(layer - tileLayers)) ? g_ps1S3DOps.band : NULL;
     layer->ps1Strip        = strip != NULL;
+    s_oc = g_ps1OcclFn && !strip ? g_ps1OcclFn(layer, s_layerFrame) : NULL; // docs/perf/57 P27
     if (layer->ps1Uniform == 1) {
         // 3.3c: one X for every line, rows consecutive from ps1UniformY: bands are the tile rows (split where the
         // palette bank changes), as the scan below would find them
@@ -1885,8 +1949,11 @@ __attribute__((optimize("O2"))) void RSDK::PS1DrawLayerHScroll(TileLayer *layer)
                 const PS1Band b = { (int16)cy, (uint8)h, bank, x, ly, 0 };
                 PS1StripBands(layer, &b, 1);
             }
-            else
-                DrawBandInto(e, layer, cy, h, x, ly, bank);
+            else {
+                int32 skip = 0, sxEnd = PS1_SCREEN_PX;
+                if (!s_oc || PS1OcclTrim(s_oc, cy, h, x, skip, sxEnd))
+                    DrawBandInto(e, layer, cy, h, x, ly, bank, skip, sxEnd);
+            }
             cy += h;
         }
         if (!strip)

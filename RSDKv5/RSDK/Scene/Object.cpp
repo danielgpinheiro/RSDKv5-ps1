@@ -1802,6 +1802,10 @@ void RSDK::ProcessObjectDrawLists()
 #if RETRO_PLATFORM == RETRO_PS1
                         layer->ps1Uniform = layer->ps1Direct = 0; // ProcessParallax may set them (3.3c / h); a callback's lines are its own
                         const uint8 cut = ps1LayerCut[list->layerDrawList[i]]; // 9v.4: a background layer cut
+                        if (!cut && PS1LayerCovered(layer)) { // P27: opaque foreground drawn later hides all of it
+                            PS1_PART_END(5);
+                            continue;
+                        }
 #endif
                         if (layer->scanlineCallback)
                             layer->scanlineCallback(scanlines); // a cut layer's callback still runs (clip bounds, palettes)

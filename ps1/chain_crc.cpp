@@ -74,6 +74,40 @@ void PS1ChainCrcReleased(bool all) {
 
 extern "C" __attribute__((noinline)) void ps1ChainCrcFull() { __asm__ volatile(""); }
 
+#if PS1_CHAIN_CRC == 2
+// `make CHAINCRC=2` (docs/perf/57 P27): the drawn pixels instead of the words, for a change that leaves out primitives
+// nothing shows of: frame f's entry = the hash of frame f - 1's 320 x 240 pixels (the buffer not drawn into now), read
+// back through GP0(C0h) once the GPU is idle; its "word count" is the number of different pixel words read in a row (a
+// blank picture has 1). ~1 more frame of CPU a frame: no timings from it.
+extern volatile uint32_t g_ps1FrameBufferY;
+void PS1ChainCrcFrame() {
+    volatile uint32_t *gp0 = (volatile uint32_t *)0xBF801810, *gp1 = (volatile uint32_t *)0xBF801814;
+    volatile uint32_t *chcr = (volatile uint32_t *)0xBF8010A8;
+    while (*chcr & 0x01000000) __asm__ volatile("");
+    while (!(*gp1 & 0x04000000)) __asm__ volatile("");
+    const uint32_t dir = (*gp1 >> 29) & 3;
+    *gp1 = 0x04000000; // no DMA direction
+    *gp0 = 0x01000000;
+    *gp0 = 0xC0000000;
+    *gp0 = (g_ps1FrameBufferY ^ 256) << 16;
+    *gp0 = 240u << 16 | 320;
+    while (!(*gp1 & 0x08000000)) __asm__ volatile("");
+    uint32_t h = 2166136261u, n = 0, last = 0;
+    for (uint32_t i = 0; i < 320 * 240 / 2; i++) {
+        const uint32_t w = *gp0;
+        n += !i || w != last;
+        last = w;
+        h = (h ^ w) * 16777619u;
+    }
+    *gp1 = 0x04000000 | dir;
+    const uint32_t f = g_ps1PerfFrames;
+    g_ps1ChainCrc[f & 255]      = h;
+    g_ps1ChainCrcWords[f & 255] = n;
+    g_ps1ChainCrcFrames         = g_ps1ChainCrcFrames + 1;
+    if ((f & 255) == 255)
+        ps1ChainCrcFull();
+}
+#else
 void PS1ChainCrcFrame() {
     psyqo::GPU &g = *g_ps1GPU;
     uint32_t h = 2166136261u, n = 0;
@@ -105,3 +139,4 @@ void PS1ChainCrcFrame() {
     if ((f & 255) == 255)
         ps1ChainCrcFull();
 }
+#endif

@@ -9,7 +9,7 @@
 # PS1BandAsmCtx (PS1Layers.cpp), byte offsets:
 #   0 w, 4 lim, 8 end, 12 page, 16 chunk (u16 *), 20 sub, 24 tx, 28 xsize, 32 chunkRow, 36 rowSel, 40 sx, 44 yWord,
 #   48 tileImage (u16 *), 52 images (6-byte records), 56 flipLive, 60 pieces, 64 frects, 68 ps1SegPool, 72 ps1RowPool,
-#   76 t (out), 80 flipCopies (9v.10: the scene has a copy of every flipped tile; ps1-ufo: a flipped tile's copy found in
+#   76 t (out), 84 sxEnd (P27), 80 flipCopies (9v.10: the scene has a copy of every flipped tile; ps1-ufo: a flipped tile's copy found in
 #   PS1TileHFlipImage's cache is drawn here, a miss goes to the C body)
         .set noreorder
         .set noat
@@ -44,6 +44,8 @@ PS1BandFastAsm:
         lw      $a3, 52($a0)            # images
         lw      $t4, 56($a0)            # flipLive
         lw      $v1, 60($a0)            # pieces
+        sw      $ra, 36($sp)
+        lw      $ra, 84($a0)            # sxEnd (P27: the last visible piece's end, or the screen's)
         li      $t5, 0xFFFF
         lui     $t6, 0x0010
         ori     $t6, $t6, 0x0010        # the size word: 16 x 16
@@ -51,7 +53,7 @@ PS1BandFastAsm:
         ori     $t7, $t7, 0x8080        # GP0 7Ch: a 16 x 16 textured sprite, colour 808080
 
 .Lcol:
-        slti    $t0, $fp, 320
+        slt     $t0, $fp, $ra
         beqz    $t0, .Ldone
         sll     $t0, $s5, 1             # (delay)
         addu    $t0, $s4, $t0
@@ -318,6 +320,8 @@ PS1BandFastAsm:
         lw      $s6, 24($sp)
         lw      $s7, 28($sp)
         lw      $fp, 32($sp)
+        lw      $ra, 36($sp)
+        nop
         jr      $ra
         addiu   $sp, $sp, 40            # (delay)
         .size PS1BandFastAsm, .-PS1BandFastAsm

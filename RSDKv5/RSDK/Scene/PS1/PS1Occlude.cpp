@@ -1,8 +1,8 @@
 // PS1 port (docs/perf/57 P25, PSZ1's paper rollers): the hidden background pieces' foreground cells. Linked into the
-// overlays of the folders whose setup asks for it (tools/gen_overlays.py EXTRAS 'occlude': PSZ1Setup); PS1OccludeLink
+// overlays of the folders whose setup asks for it (tools/gen_overlays.py EXTRAS 'occlude': PSZ1Setup, SPZ1Setup); PS1OccludeLink
 // plugs it in (Scene.hpp g_ps1OcclFn, g_ps1TileOpaqueDst: the tile load reads the .ptl's opaque bits into s_opaque).
 //
-// Once a frame, at the first background layer that asks (PS1DrawLayerBasic), the screen's 16 x 23 cells of every
+// Once a frame, at the first background layer that asks (PS1DrawLayerBasic, PS1DrawLayerHScroll; P27: PS1LayerCovered), the screen's 16 x 23 cells of every
 // foreground that will draw after it are marked opaque where the tile there is: an H-scroll layer drawn this frame with
 // one scroll info and no deformation (ProcessParallax's uniform case: one X, consecutive rows; no scanline callback, no
 // cut, no one-colour table, no strip), its X / Y computed as ProcessParallax will (the camera and scroll positions are
@@ -156,6 +156,10 @@ __attribute__((optimize("O2"))) void PS1OcclBuild()
         if (s_rows.row[r] != PS1OcclRow(r, 0, 23))
             g_ps1OcclWrong = g_ps1OcclWrong + 1;
 #endif
+    uint32 every = 0xFFFFFFFF; // (screen lines 0 .. size.y - 1, x 0 .. 319)
+    for (int32 r = (currentScreen->size.y - 1 + fy) >> 4; r >= 0; --r) every &= s_rows.row[r];
+    const uint32 full = ((1u << (((319 + fx) >> 4) + 1)) - 1) << 1;
+    s_rows.all = !(~every & full);
     s_rows.fx = fx, s_rows.fy = fy, s_minKey = minKey, s_ok = true;
 }
 

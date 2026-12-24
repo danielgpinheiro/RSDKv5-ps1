@@ -99,7 +99,8 @@ ifneq ($(DEBUG_OVERLAY),)
 PS1_SRCS += ps1/debug_overlay.cpp
 endif
 # `make CHAINCRC=1` (docs/perf/80): every frame's GPU command words hashed into g_ps1ChainCrc (ps1/chain_crc.cpp), for
-# exact A/B proofs over a whole run (tools/play/chain_crc.sh). A test build: `make dist` refuses it.
+# exact A/B proofs over a whole run (tools/play/chain_crc.sh). A test build: `make dist` refuses it. CHAINCRC=2: the last
+# frame's 320 x 240 pixels read back from VRAM instead (docs/perf/57 P27: a change that leaves out hidden primitives).
 ifneq ($(CHAINCRC),)
 PS1_SRCS += ps1/chain_crc.cpp
 endif
@@ -160,7 +161,7 @@ ifneq ($(PERF_HUD),)
 CPPFLAGS += -DPS1_PERF_HUD=1
 endif
 ifneq ($(CHAINCRC),)
-CPPFLAGS += -DPS1_CHAIN_CRC=1
+CPPFLAGS += -DPS1_CHAIN_CRC=$(CHAINCRC)
 endif
 # `make CHAINRING=0` (docs/perf/82): every frame waits for the last one's DMA at its first write, as before the ring
 # (ps1/chain_ring.hh): the A/B side of its measurements. `make dist` refuses it.
