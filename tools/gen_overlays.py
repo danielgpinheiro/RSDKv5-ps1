@@ -56,6 +56,8 @@ EXTRAS = {'video': ({'TitleSetup', 'UIVideo'}, ['ps1/fmv.o', 'ps1/video.o', 'ps1
           'occlude': ({'PSZ1Setup', 'SPZ1Setup', 'PSZ2Setup', 'HCZSetup'}, ['RSDKv5/RSDK/Scene/PS1/PS1Occlude.o'], 'PS1OccludeLink'),
           # P28: the sprites' CLUTs on the water's palette bank, one upload a frame each (HCZ under water)
           'bankclut': ({'HCZSetup'}, ['RSDKv5/RSDK/Scene/PS1/PS1BankClut.o'], 'PS1BankClutLink'),
+          # P29: the foregrounds that ripple under water, from tiles kept between frames (HCZ)
+          'ripple': ({'HCZSetup'}, ['RSDKv5/RSDK/Scene/PS1/PS1Ripple.o'], 'PS1RippleLink'),
           # P1 (docs/perf/57): the rotozoom layers' tile path (8.4 KB) for the act units whose scenes have a LAYER_ROTOZOOM
           # layer (no class names it: chosen from the scene files in `plan`, by unit: FBZ1 has one, FBZ2 not)
           'rototile': (set(), ['RSDKv5/RSDK/Scene/PS1/PS1RotoTile.o'], 'PS1RotoTileLink')}
@@ -432,7 +434,12 @@ def stubs(argv):
     for name, (_, eobjs, _) in EXTRAS.items():
         if extra_folders(name):
             vobjs = [os.path.join(REPO, o) for o in eobjs]
-            vdef = nm_syms(vobjs, '--defined-only')
+            vdef = set(nm_syms(vobjs, '--defined-only'))
+            # P29: nor what another part linked into every one of its folders' overlays defines (the ripple's drawer uses the
+            # hidden pieces' module: kept, that whole module was in the resident too)
+            for other, (_, oobjs, _) in EXTRAS.items():
+                if other != name and extra_folders(name) <= extra_folders(other):
+                    vdef |= set(nm_syms([os.path.join(REPO, o) for o in oobjs], '--defined-only'))
             keep |= {u for u in nm_syms(vobjs, '-u') if u in res_def and u not in vdef}
     keep |= {'PS1VideoMalloc', 'PS1VideoFree'} & res_def
     open(os.path.join(GEN, 'ovl_keep.txt'), 'w').write(''.join('-u %s\n' % k for k in sorted(keep)))

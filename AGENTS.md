@@ -170,6 +170,10 @@ before `target remote`, `set architecture mips:3000`).
   PTL2: tiles + one-colour line tables + H-flipped copies for per-line rows; `SetTile` / `DrawAniTile` on their tiles
   switch those off. The scratchpad (1 KB) belongs to the layer drawer. After `make gfx`, rebuild the disc before
   comparing with `layer_reference.sh` (the host reads `build/gfx`).
+- **Hydrocity's rippling layers are drawn from tiles kept between frames** (`RSDK/Scene/PS1/PS1Ripple.cpp`, HCZ's overlays, P29): a
+  new way to change a tile, its image or its CLUT must count in `g_ps1LayoutWrites`, `g_ps1TileLoads`, `g_ps1AniTileCalls` (and
+  the tile be in the file's `Animated`) or `g_ps1HFlipDrops`, else HCZ shows the old tile. Check: `EXTRA_CPPFLAGS=-DPS1_CHECK_RIPPLE=1`
+  (touch the file), `g_ps1RippleWrong` = 0.
 - **Overlay objects have header dependencies** (`OVL_DEPS` in the Makefile, phase 8): before it, a header change left
   overlay objects stale (the Menu read globals 5,888 B off). After touching a shared header, `make` must recompile the
   overlay objects; check with the `.dep` files.

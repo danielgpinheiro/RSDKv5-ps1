@@ -196,6 +196,9 @@ const PS1OcclRows *PS1OcclGet(TileLayer *layer, uint32 frame)
 }
 } // namespace
 
+// P29 (PS1Ripple.cpp): the answer PS1DrawLayerHScroll just got for the layer it is drawing
+const PS1OcclRows *PS1OcclNow(TileLayer *layer) { return PS1OcclGet(layer, s_frame); }
+
 extern "C" void PS1OccludeLink()
 {
 #if PS1_NO_OCCLUDE // (test switch)
