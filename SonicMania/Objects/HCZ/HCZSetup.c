@@ -138,6 +138,11 @@ void HCZSetup_StageLoad(void)
     if (Zone->actID == 1)
         HCZSetup->background2Layer->scanlineCallback = HCZSetup_Scanline_WaterLine;
 
+#if defined RETRO_PS1_BUILD
+    // P28 (docs/perf/57): these values stay within 3 pixels and nothing deforms the foreground above the water, so its opaque tiles can still hide the background
+    extern bool32 g_ps1OcclDeform; // PS1Occlude.cpp, in this overlay
+    g_ps1OcclDeform = true;
+#endif
     // All Layers between FG Low & FG High get foreground water deformation applied
     for (int32 layerID = Zone->fgLayer[0]; layerID <= Zone->fgLayer[1]; ++layerID) {
         TileLayer *layer   = RSDK.GetTileLayer(layerID);

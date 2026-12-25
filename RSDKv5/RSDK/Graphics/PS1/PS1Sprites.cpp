@@ -466,6 +466,8 @@ bool PS1RozoDraw(int32 x, int32 y, int32 w, int32 h, int32 u, int32 v, uint32 tp
 // while this comment, tools/gfx/vram_plan.py and ps1/version_stamp.cpp all said x 256-287, so slot 318 sat on the build
 // stamp's CLUT at (288, 511): a bank copy drawn on the Title overwrote the stamp's colours until the next overlay load
 #define PS1_SPRITE_CLUT_SCRATCH 316
+#define PS1_SPRITE_CLUT_SCRATCH_ATTR                                                                                                  \
+    ((PS1_SPRITE_CLUT_SCRATCH % PS1_SPRITE_CLUTS_PER_ROW) | (496 + PS1_SPRITE_CLUT_SCRATCH / PS1_SPRITE_CLUTS_PER_ROW) << 6)
 
 // The frame's CLUT when its top line uses palette bank `bank` != 0 (SetActivePalette: the PC draws each line with its
 // bank as it is now), or bank 0 when a palette write in this draw phase changed it (9f): the same palette indices from that bank, uploaded in the chain right before the draw (an 8-bit
@@ -475,6 +477,11 @@ bool PS1RozoDraw(int32 x, int32 y, int32 w, int32 h, int32 u, int32 v, uint32 tp
 // draw (PS1SubClutRestore)
 uint32 PS1BankClut(uint16 attr, int32 bank, bool invert = false)
 {
+    if (g_ps1BankClutFn) { // P28: the frame's copy used again (PS1BankClut.cpp, HCZ under water)
+        uint32 copy = g_ps1BankClutFn(attr, bank, invert);
+        if (copy)
+            return copy;
+    }
     static uint16 s_row[256];
     static int32 s_flip = 0;
     const uint16 inv = invert ? 0x7FFF : 0; // STP stays set: an inverted white (0x8000) is drawn, not transparent
@@ -502,11 +509,10 @@ uint32 PS1BankClut(uint16 attr, int32 bank, bool invert = false)
     const bool cacheable = !bank;
     const uint16 key     = (uint16)(slot | (invert ? 0x8000u : 0u)); // (slot < 0x200)
     if (cacheable) {
-        const uint32 g = g_ps1ClutCopyGen;
-        if (s_copyGen[0] == g && s_copySlot[0] == key)
-            return (PS1_SPRITE_CLUT_SCRATCH % PS1_SPRITE_CLUTS_PER_ROW) | (496 + PS1_SPRITE_CLUT_SCRATCH / PS1_SPRITE_CLUTS_PER_ROW) << 6;
-        if (s_copyGen[1] == g && s_copySlot[1] == key)
-            return ((PS1_SPRITE_CLUT_SCRATCH + 1) % PS1_SPRITE_CLUTS_PER_ROW) | (496 + (PS1_SPRITE_CLUT_SCRATCH + 1) / PS1_SPRITE_CLUTS_PER_ROW) << 6;
+#pragma GCC unroll 1
+        for (uint32 k = 0; k < 2; ++k)
+            if (s_copyGen[k] == g_ps1ClutCopyGen && s_copySlot[k] == key)
+                return PS1_SPRITE_CLUT_SCRATCH_ATTR + k;
     }
     s_row[0] = 0;
     for (int32 i = 1; i < 16; ++i) {
@@ -514,11 +520,9 @@ uint32 PS1BankClut(uint16 attr, int32 bank, bool invert = false)
         s_row[i] = ac[slot].map[i] ? (uint16)((PS1ClutColour(c) ^ inv) | 0x8000 * invert) : 0;
     }
     s_flip ^= 1;
-    uint32 scratch = PS1_SPRITE_CLUT_SCRATCH + (uint32)s_flip;
-    int16 x = (int16)((scratch % PS1_SPRITE_CLUTS_PER_ROW) * 16), y = (int16)(496 + scratch / PS1_SPRITE_CLUTS_PER_ROW);
-    PS1UploadClut(s_row, 16, x, y);
+    PS1UploadClut(s_row, 16, (int16)((PS1_SPRITE_CLUT_SCRATCH_ATTR + s_flip) << 4 & 0x3F0), PS1_SPRITE_CLUT_SCRATCH_ATTR >> 6);
     s_copyGen[s_flip] = cacheable ? g_ps1ClutCopyGen : 0, s_copySlot[s_flip] = key;
-    return (uint32)(x >> 4) | (uint32)y << 6;
+    return PS1_SPRITE_CLUT_SCRATCH_ATTR + (uint32)s_flip;
 }
 
 // 9f: after an INK_SUB draw of an 8-bit frame, its bank's row back to the colours the other draws use

@@ -1798,6 +1798,7 @@ __attribute__((always_inline)) inline void PS1ScanBands(TileLayer *layer, int32 
 // DrawLayerBasic re-reads the scanline at every row: a layer with several scroll infos (PSZ1 Background 2's bands at
 // 48 / 64 / 80, SPZ1 Background 1) moves each band at its speed (MA-226; until then every row took the first line's x,
 // so the bands slid against each other and jumped when the camera's y crossed a band edge)
+uint32 (*RSDK::g_ps1BankClutFn)(uint32 attr, int32 bank, bool invert) = NULL; // docs/perf/57 P28 (Scene.hpp)
 const RSDK::PS1OcclRows *(*RSDK::g_ps1OcclFn)(TileLayer *layer, uint32 frame) = NULL; // docs/perf/57 P25 (Scene.hpp)
 bool RSDK::PS1LayerCovered(const TileLayer *layer)
 {

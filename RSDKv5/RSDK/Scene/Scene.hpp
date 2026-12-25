@@ -266,6 +266,9 @@ struct PS1OcclRows {
 };
 extern const PS1OcclRows *(*g_ps1OcclFn)(TileLayer *layer, uint32 frame);
 extern uint8 *g_ps1TileOpaqueDst;
+// docs/perf/57 P28 (HCZ under water): set by an overlay that carries PS1BankClut.cpp: a sprite's CLUT on the water's bank, its
+// frame's one copy (0: PS1Sprites.cpp PS1BankClut builds and uploads one)
+extern uint32 (*g_ps1BankClutFn)(uint32 attr, int32 bank, bool invert);
 bool PS1LayerCovered(const TileLayer *layer); // P27: all of it on the screen is: neither its parallax nor its draw is run
 void PS1LayerCutsLoad(const char *folder, const char *sceneID);
 void PS1DrawLayerRotozoom(TileLayer *layer); // 4.1d: DrawLayerRotozoom (a quad per tile, corners placed by the scanlines)

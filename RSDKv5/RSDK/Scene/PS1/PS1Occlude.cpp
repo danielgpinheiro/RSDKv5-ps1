@@ -1,5 +1,5 @@
 // PS1 port (docs/perf/57 P25, PSZ1's paper rollers): the hidden background pieces' foreground cells. Linked into the
-// overlays of the folders whose setup asks for it (tools/gen_overlays.py EXTRAS 'occlude': PSZ1Setup, SPZ1Setup); PS1OccludeLink
+// overlays of the folders whose setup asks for it (tools/gen_overlays.py EXTRAS 'occlude': PSZ1Setup, SPZ1Setup, PSZ2Setup, HCZSetup); PS1OccludeLink
 // plugs it in (Scene.hpp g_ps1OcclFn, g_ps1TileOpaqueDst: the tile load reads the .ptl's opaque bits into s_opaque).
 //
 // Once a frame, at the first background layer that asks (PS1DrawLayerBasic, PS1DrawLayerHScroll; P27: PS1LayerCovered), the screen's 16 x 23 cells of every
@@ -15,6 +15,9 @@
 
 using namespace RSDK;
 
+// P28 (docs/perf/57): set by a scene's setup whose foregrounds deform under water only, by less than a cell, for good (HCZ: 3
+// pixels, HCZSetup_StageLoad): under water such a foreground covers where a cell and both its neighbours are opaque
+extern "C" { bool32 g_ps1OcclDeform = false; }
 extern "C" volatile uint32 g_ps1LayoutWrites; // Scene.cpp: tiles changed by PS1SetTile
 #if PS1_CHECK_OCCLUDE
 extern "C" {
@@ -25,7 +28,8 @@ volatile uint32 g_ps1OcclBuilds = 0, g_ps1OcclShifts = 0, g_ps1OcclWrong = 0; //
 namespace
 {
 uint8 s_opaque[128]; // bit t: tile t is opaque (the .ptl's, the tiles with no image cleared)
-PS1OcclRows s_rows;
+PS1OcclRows s_rows, s_eroded; // s_eroded: P28, the covering cells while a foreground deforms
+bool s_deform = false;
 uint32 s_frame = 0, s_loads = 0xFFFFFFFF, s_minKey = 0; // s_minKey: the first foreground's draw order (group << 8 | layer)
 bool s_ok = false;
 // The cells kept from frame to frame (they change only when the cells' origin, a tile, the tile set or the foregrounds do):
@@ -86,6 +90,7 @@ __attribute__((optimize("O2"))) void PS1OcclBuild()
     int32 fx = -1, fy = -1, n = 0;
     uint32 minKey = 0xFFFF, set = 0, offs = 0;
     PS1OcclFg fg[4];
+    s_deform = false;
     for (int32 l = 0; l < LAYER_COUNT && n < 4; ++l) {
         TileLayer *layer = &tileLayers[l];
         const uint8 g    = layer->drawGroup[scr];
@@ -94,7 +99,7 @@ __attribute__((optimize("O2"))) void PS1OcclBuild()
             continue;
         const ScrollInfo *si = &layer->scrollInfo[layer->ps1LineScrollOne];
         const int32 pw = TILE_SIZE * layer->xsize, ph = TILE_SIZE * layer->ysize;
-        if (si->deform || PS1TileSolidLines(l, ph) || PS1TileStrip(l))
+        if ((si->deform && !g_ps1OcclDeform) || PS1TileSolidLines(l, ph) || PS1TileStrip(l))
             continue;
         // ProcessParallax's LAYER_HSCROLL, the uniform case (Scene.cpp): ps1UniformX / ps1UniformY
         int16 x = FROM_FIXED(si->scrollPos + (currentScreen->position.x * si->parallaxFactor << 8)) % pw;
@@ -107,6 +112,7 @@ __attribute__((optimize("O2"))) void PS1OcclBuild()
             fx = x & 15, fy = y & 15;
         else if ((x & 15) != fx || (y & 15) != fy)
             continue; // (another phase: left out, which only draws more)
+        s_deform |= si->deform != 0;
         const uint32 key = (uint32)g << 8 | (uint32)l;
         minKey           = key < minKey ? key : minKey;
         fg[n].layer = layer, fg[n].cx = PS1Wrap((x >> 4) - 1, layer->xsize), fg[n].cy = y >> 4;
@@ -156,11 +162,27 @@ __attribute__((optimize("O2"))) void PS1OcclBuild()
         if (s_rows.row[r] != PS1OcclRow(r, 0, 23))
             g_ps1OcclWrong = g_ps1OcclWrong + 1;
 #endif
-    uint32 every = 0xFFFFFFFF; // (screen lines 0 .. size.y - 1, x 0 .. 319)
-    for (int32 r = (currentScreen->size.y - 1 + fy) >> 4; r >= 0; --r) every &= s_rows.row[r];
+    PS1OcclRows &out = s_deform ? s_eroded : s_rows;
+    if (s_deform) { // P28: under water each line of the foreground may lie up to 15 pixels to either side: a cell's pixels are
+                    // then in it or in the one beside it (the 23 columns reach one past the screen's on both sides). The
+                    // cells wholly above the water line keep their place (g_ps1OcclDeform's promise)
+        const int32 water = currentScreen->waterDrawPos;
+        for (int32 r = 0; r < 16; ++r) {
+            const uint32 m = s_rows.row[r];
+            out.row[r]     = m & (m << 1) & (m >> 1);
+            if ((r << 4) - fy + 15 < water)
+                out.row[r] = m;
+        }
+    }
+    uint32 every = 0xFFFFFFFF, any = 0; // (screen lines 0 .. size.y - 1, x 0 .. 319)
+    for (int32 r = (currentScreen->size.y - 1 + fy) >> 4; r >= 0; --r) every &= out.row[r], any |= out.row[r];
+    // P28: only the pieces at a strip's ends are left out (PS1OcclTrim), so with no covering cell on the screen's first or
+    // last column there is nothing to ask for
+    if (!(any & (2u | 2u << ((319 + fx) >> 4))))
+        return;
     const uint32 full = ((1u << (((319 + fx) >> 4) + 1)) - 1) << 1;
-    s_rows.all = !(~every & full);
-    s_rows.fx = fx, s_rows.fy = fy, s_minKey = minKey, s_ok = true;
+    out.all = !(~every & full);
+    out.fx = fx, out.fy = fy, s_minKey = minKey, s_ok = true;
 }
 
 const PS1OcclRows *PS1OcclGet(TileLayer *layer, uint32 frame)
@@ -170,7 +192,7 @@ const PS1OcclRows *PS1OcclGet(TileLayer *layer, uint32 frame)
         PS1OcclBuild();
     }
     const uint32 key = (uint32)layer->drawGroup[sceneInfo.currentScreenID] << 8 | (uint32)(layer - tileLayers);
-    return s_ok && key < s_minKey ? &s_rows : NULL; // only for a layer every marked foreground draws after
+    return s_ok && key < s_minKey ? (s_deform ? &s_eroded : &s_rows) : NULL; // only for a layer every marked foreground draws after
 }
 } // namespace
 

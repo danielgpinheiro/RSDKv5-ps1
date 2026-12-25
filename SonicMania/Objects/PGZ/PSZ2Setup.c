@@ -86,6 +86,13 @@ void PSZ2Setup_StageLoad(void)
     PSZ2Setup->aniTiles1 = RSDK.LoadSpriteSheet("PSZ2/AniTiles.gif", SCOPE_STAGE);
     PSZ2Setup->aniTiles2 = RSDK.LoadSpriteSheet("PSZ2/AniTiles2.gif", SCOPE_STAGE);
 
+#if defined RETRO_PS1_BUILD
+    // P28 (docs/perf/57): the scene marks both foregrounds as deforming, but nothing writes deformation data here before
+    // the outro's FXRuby, which sets the flags itself (FXRuby_SetupLayerDeformation). Without them each foreground is one
+    // X for every line: no per-line scan, and its opaque tiles can hide the background (PS1Occlude.cpp)
+    for (int32 f = 0; f < 2; ++f) RSDK.GetTileLayer(Zone->fgLayer[f])->scrollInfo[0].deform = false;
+#endif
+
     if (!isMainGameMode() || !globals->atlEnabled || CutsceneRules_CheckStageReload()) {
         Zone->cameraBoundsL[0] = 1024;
         Zone->cameraBoundsL[1] = 1024;
