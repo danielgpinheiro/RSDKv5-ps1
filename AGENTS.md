@@ -174,6 +174,10 @@ before `target remote`, `set architecture mips:3000`).
   new way to change a tile, its image or its CLUT must count in `g_ps1LayoutWrites`, `g_ps1TileLoads`, `g_ps1AniTileCalls` (and
   the tile be in the file's `Animated`) or `g_ps1HFlipDrops`, else HCZ shows the old tile. Check: `EXTRA_CPPFLAGS=-DPS1_CHECK_RIPPLE=1`
   (touch the file), `g_ps1RippleWrong` = 0.
+  **Its backgrounds are GPU commands kept between frames** (P31, same file): one set per draw buffer, linked behind a drawing offset
+  (GP0 E5h) and, for part of a row, a drawing area (E3h / E4h); both must be put back before anything else draws (`PlaceBack`).
+  The same counters invalidate them. A drawing area one line high draws nothing in PCSX-Redux: such a band goes the old way.
+  Compare speed only over the same point list: a longer tour leaves another state at the same point.
 - **Overlay objects have header dependencies** (`OVL_DEPS` in the Makefile, phase 8): before it, a header change left
   overlay objects stale (the Menu read globals 5,888 B off). After touching a shared header, `make` must recompile the
   overlay objects; check with the `.dep` files.

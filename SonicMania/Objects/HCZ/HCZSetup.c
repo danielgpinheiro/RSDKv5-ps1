@@ -142,6 +142,11 @@ void HCZSetup_StageLoad(void)
     // P28 (docs/perf/57): these values stay within 3 pixels and nothing deforms the foreground above the water, so its opaque tiles can still hide the background
     extern bool32 g_ps1OcclDeform; // PS1Occlude.cpp, in this overlay
     g_ps1OcclDeform = true;
+    // P31: a background whose scroll infos do not deform never reaches the overlay's drawer (ProcessParallax): one flag set, on
+    // an info whose deformation values are all 0 (Background 1) or that no line uses (act 1's Background 2, the last)
+    RSDK.GetTileLayer(0)->scrollInfo[0].deform = true;
+    if (!Zone->actID)
+        HCZSetup->background2Layer->scrollInfo[HCZSetup->background2Layer->scrollInfoCount - 1].deform = true;
 #endif
     // All Layers between FG Low & FG High get foreground water deformation applied
     for (int32 layerID = Zone->fgLayer[0]; layerID <= Zone->fgLayer[1]; ++layerID) {
@@ -243,6 +248,13 @@ void HCZSetup_Scanline_WaterLine(ScanlineInfo *scanlines)
 
     screenY    = CLAMP(screenY, 0, screen->size.y);
     waterLevel = CLAMP(waterLevel, 0, screen->size.y);
+
+#if defined RETRO_PS1_BUILD
+    // P31 (docs/perf/57): the drawer works these lines out itself, only where it needs one (PS1Ripple.cpp, in this overlay)
+    extern bool32 PS1RippleWater(int32 screenY, int32 waterLevel, int32 height, int32 cameraX);
+    if (PS1RippleWater(screenY, waterLevel, scanlineHeight, screen->position.x))
+        return;
+#endif
 
     ScanlineInfo *scanlinePtr = &scanlines[screenY];
 
