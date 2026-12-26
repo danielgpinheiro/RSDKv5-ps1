@@ -22,6 +22,13 @@ typedef enum {
     WATER_PRIORITY_HIGHEST,
 } WaterPriorities;
 
+#if defined RETRO_PS1_BUILD
+typedef struct {
+    uint16 *entries;
+    int32 entryCount;
+} WaterPS1TypeGroup;
+#endif
+
 // Object Class
 struct ObjectWater {
     RSDK_OBJECT
@@ -61,6 +68,10 @@ struct ObjectWater {
     Animator wakeAnimator;
     int32 unused3;
     bool32 playingSkimSfx;
+#if defined RETRO_PS1_BUILD // docs/perf/57 P32 (WATER_PS1_FOREACH_CARRIER below)
+    WaterPS1TypeGroup ps1Carriers;
+    void (*ps1ListWaters)(int32 classID);
+#endif
 };
 
 // Entity Class
@@ -155,15 +166,29 @@ void Water_Draw_Bubble(void);
 // Water skipped as there), without an engine call per entry. HCZ's bubbles each walk every active Water (themselves
 // included) to find the pools: GetActiveEntities was 25.7 hblanks a frame at HCZ1 x 11008. A body must not `break`
 // (only the inner loop would stop) nor use foreach_return (it pops foreach_active's stack); a plain `return` is fine.
-typedef struct {
-    uint16 *entries;
-    int32 entryCount;
-} WaterPS1TypeGroup;
 extern WaterPS1TypeGroup Water_PS1TypeGroups[] __asm__("_ZN4RSDK10typeGroupsE");
 extern EntityWater *Water_PS1Entities[] __asm__("_ZN4RSDK15objectEntityPtrE");
 #define WATER_PS1_FOREACH_ACTIVE(entity)                                                                                                             \
     for (const uint16 *entity##PS1S = Water_PS1TypeGroups[Water->classID].entries,                                                                \
                       *entity##PS1End = entity##PS1S + Water_PS1TypeGroups[Water->classID].entryCount;                                           \
+         entity##PS1S < entity##PS1End; ++entity##PS1S)                                                                                            \
+        for (EntityWater *entity = Water_PS1Entities[*entity##PS1S]; entity && entity->classID == Water->classID; entity = NULL)
+
+// P32: the same walk over the pools alone. Water_StaticUpdate (every frame, before any update) lists the group's WATER_POOL
+// entries in its order; the group stays as it is until the update pass has ended (PS1TypeGroupsBuild) and only the scene makes
+// pools, so a body that takes nothing but pools sees the same ones. For Update code only; keep the body's type test (a list
+// that did not fit is the whole group). HCZ1 x 14108: ~115 bubbles and 3 gondolas each walked ~120 entries for a pool or two
+extern WaterPS1TypeGroup Water_PS1Pools;
+// The big bubbles that carry a player, listed by the same walk: for StaticUpdate code (Fan, Current), which leaves their state
+// and players alone. Each of the StaticUpdates that uses the lists calls Water->ps1ListWaters with its own class ID first: they
+// run in class order, so an ID not past the last one is a new frame's first (Water's own runs whenever the others do)
+// (both reached through Water, not by name: Fan is in overlays without Water.c too, where a name would become a resident stub)
+#define WATER_PS1_FOREACH_CARRIER(entity)                                                                                                            \
+    for (const uint16 *entity##PS1S = Water->ps1Carriers.entries, *entity##PS1End = entity##PS1S + Water->ps1Carriers.entryCount;                     \
+         entity##PS1S < entity##PS1End; ++entity##PS1S)                                                                                            \
+        for (EntityWater *entity = Water_PS1Entities[*entity##PS1S]; entity && entity->classID == Water->classID; entity = NULL)
+#define WATER_PS1_FOREACH_POOL(entity)                                                                                                               \
+    for (const uint16 *entity##PS1S = Water_PS1Pools.entries, *entity##PS1End = entity##PS1S + Water_PS1Pools.entryCount;                           \
          entity##PS1S < entity##PS1End; ++entity##PS1S)                                                                                            \
         for (EntityWater *entity = Water_PS1Entities[*entity##PS1S]; entity && entity->classID == Water->classID; entity = NULL)
 #endif

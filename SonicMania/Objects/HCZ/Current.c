@@ -28,7 +28,12 @@ void Current_StaticUpdate(void)
         int32 offsetH = 0;
         int32 offsetV = 0;
 
+#if defined RETRO_PS1_BUILD // docs/perf/57 P32: the ones the body takes (Water.h)
+        Water->ps1ListWaters(Current->classID);
+        WATER_PS1_FOREACH_CARRIER(water)
+#else
         foreach_active(Water, water)
+#endif
         {
             if (water->state == Water_State_BigBubble && water->activePlayers) {
                 foreach_active(Current, current)

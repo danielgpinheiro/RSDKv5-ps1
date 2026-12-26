@@ -26,7 +26,10 @@ static inline uint16 Colour(uint16 c) // PS1Sprites.cpp PS1ClutColour
 // here each atlas CLUT gets one copy, kept in the slots PS1BankTiles leaves free after its tile CLUTs' (rows 242-247, X 0-255:
 // 16 a row), and the 8-bit frames' 256 entries (row 241) go up once. A copy is used again only while it holds the words a new
 // upload would write: the frame, the mask colour and the uploads recorded so far unchanged (g_ps1ClutCopyGen, which counts the
-// writes to bank 0 only) and the bank's own colours equal to those it was built from (compared). Bank 1 only (HCZ's; another
+// writes to bank 0 only) and the bank's own colours equal to those it was built from. P32: those are no longer compared at every
+// draw (~10 hblanks a frame with a hundred sprites under water): inside a frame's draw phase only LaundroMobile_Draw_Boss /
+// _Destroyed write them (HCZ's overlays), and they move g_ps1ClutCopyGen. A new draw-phase write of bank 1 must too:
+// PS1_CHECK_BANKCLUT compares as before and counts the copies that went stale (g_ps1BankClutChanged = 0). Bank 1 only (HCZ's; another
 // bank's own row may lie in 242-247): 0 = PS1BankClut's own way, also for the inverted colours (INK_SUB), which leave row 241
 // to be put back (PS1SubClutRestore)
 #define PS1_BANKCLUT_COPIES 32
@@ -34,8 +37,12 @@ __attribute__((optimize("O2"))) static uint32 BankClut(uint32 attr, int32 bank, 
 {
     static uint32 s_gen, s_count;
     static bool s_row;
-    static uint16 s_keys[PS1_BANKCLUT_COPIES], s_from[PS1_BANKCLUT_COPIES][16]; // [n][1-15]: the bank's colours copy n was built from
+    static uint16 s_keys[PS1_BANKCLUT_COPIES];
+    static uint8 s_at[512]; // the copy of an atlas CLUT (checked against s_keys)
+#if PS1_CHECK_BANKCLUT
+    static uint16 s_from[PS1_BANKCLUT_COPIES][16]; // [n][1-15]: the bank's colours copy n was built from
     static uint32 s_rowFrom[128];
+#endif
     if (bank != 1)
         return 0;
     if (s_gen != g_ps1ClutCopyGen)
@@ -49,6 +56,7 @@ __attribute__((optimize("O2"))) static uint32 BankClut(uint32 attr, int32 bank, 
             s_row = false;
             return 0;
         }
+#if PS1_CHECK_BANKCLUT
         const uint32 *p = (const uint32 *)pal;
         if (s_row) {
             int32 i = 0;
@@ -60,11 +68,22 @@ __attribute__((optimize("O2"))) static uint32 BankClut(uint32 attr, int32 bank, 
             PS1_BANKCLUT_COUNT(g_ps1BankClutChanged);
         }
         for (int32 i = 0; i < 128; ++i) s_rowFrom[i] = p[i];
+#else
+        if (s_row)
+            return 241u << 6;
+#endif
         for (int32 i = 1; i < 256; ++i) row[i] = Colour(pal[i]);
         PS1UploadClut(row, 256, 0, 241);
         s_row = true;
         return 241u << 6;
     }
+#if !PS1_CHECK_BANKCLUT
+    const uint32 have = s_at[slot & 511];
+    if (!invert && have < s_count && s_keys[have] == slot) {
+        const uint32 at = PS1TileClutCount() + have;
+        return (at & 15) | (242 + (at >> 4)) << 6;
+    }
+#endif
     const PS1AtlasClut *ac = PS1AtlasCluts();
     if (invert || !ac || slot >= PS1AtlasClutCount())
         return 0;
@@ -72,6 +91,7 @@ __attribute__((optimize("O2"))) static uint32 BankClut(uint32 attr, int32 bank, 
     uint32 k         = 0;
     while (k < s_count && s_keys[k] != slot) ++k;
     const uint32 at = PS1TileClutCount() + k, x = at & 15, y = 242 + (at >> 4);
+#if PS1_CHECK_BANKCLUT
     if (k < s_count) {
         int32 i = 1;
         while (i < 16 && s_from[k][i] == pal[map[i]]) ++i;
@@ -81,14 +101,19 @@ __attribute__((optimize("O2"))) static uint32 BankClut(uint32 attr, int32 bank, 
         }
         PS1_BANKCLUT_COUNT(g_ps1BankClutChanged);
     }
-    else {
+    else
+#endif
+    {
         if (k >= PS1_BANKCLUT_COPIES || at >= 96)
             return 0;
         s_keys[s_count++] = (uint16)slot;
+        s_at[slot & 511]  = (uint8)k;
     }
     for (int32 i = 1; i < 16; ++i) {
+#if PS1_CHECK_BANKCLUT
         s_from[k][i] = pal[map[i]];
-        row[i]       = map[i] ? Colour(pal[map[i]]) : 0;
+#endif
+        row[i] = map[i] ? Colour(pal[map[i]]) : 0;
     }
     PS1UploadClut(row, 16, (int16)(x << 4), (int16)y);
     return x | y << 6;

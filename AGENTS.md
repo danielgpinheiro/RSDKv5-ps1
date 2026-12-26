@@ -178,6 +178,12 @@ before `target remote`, `set architecture mips:3000`).
   (GP0 E5h) and, for part of a row, a drawing area (E3h / E4h); both must be put back before anything else draws (`PlaceBack`).
   The same counters invalidate them. A drawing area one line high draws nothing in PCSX-Redux: such a band goes the old way.
   Compare speed only over the same point list: a longer tour leaves another state at the same point.
+- **HCZ's sprites under water reuse a colour table all frame** (P32, `PS1BankClut.cpp`): bank 1 is no longer compared at each draw. Code
+  that writes bank 1 inside the draw phase of HCZ must do `++g_ps1ClutCopyGen` after it (`LaundroMobile.c`). Check:
+  `EXTRA_CPPFLAGS=-DPS1_CHECK_BANKCLUT=1` (touch the file), `g_ps1BankClutChanged` = 0.
+- **Never name a variable of an object file from a class that is also in overlays without it** (MA-241): the name becomes a jump stub in the
+  resident and every overlay writes over its code. Reach it through the class's object (`Water->ps1Carriers`); `gen_overlays.py`
+  stops the build on one. A function named so works, but each stub is resident code (24 B, of the 2 KB step).
 - **Overlay objects have header dependencies** (`OVL_DEPS` in the Makefile, phase 8): before it, a header change left
   overlay objects stale (the Menu read globals 5,888 B off). After touching a shared header, `make` must recompile the
   overlay objects; check with the `.dep` files.

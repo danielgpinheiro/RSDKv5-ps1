@@ -6,6 +6,9 @@
 // ---------------------------------------------------------------------
 
 #include "Game.h"
+#if defined RETRO_PS1_BUILD
+#include "../../../ps1/ps1_direct_sprite.h" // docs/perf/57 P32: the belt's words written here
+#endif
 
 ObjectHangConveyor *HangConveyor;
 
@@ -59,6 +62,92 @@ void HangConveyor_Create(void *data)
 
 void HangConveyor_StageLoad(void) { HangConveyor->aniFrames = RSDK.LoadSpriteAnimation("HCZ/HangConveyor.bin", SCOPE_STAGE); }
 
+#if defined RETRO_PS1_BUILD
+// P32: the belt (`length` pieces above and below, one frame, one of the two rows flipped): the words DrawSprite sends for each
+// piece, in its order, only for those on the screen. False: a case left out, DrawSprite draws them all
+extern uint32 (*PS1Conveyor_BankClutFn)(uint32 attr, int32 bank, bool32 invert) __asm__("_ZN4RSDK15g_ps1BankClutFnE");
+static bool32 HangConveyor_PS1DrawBelt(const EntityHangConveyor *self)
+{
+    const RSDKScreenInfo *screen = &ScreenInfo[SceneInfo->currentScreenID];
+    const PS1EngineFrame *f      = (const PS1EngineFrame *)self->middleAnimator.frames;
+    if (!f || self->drawFX != FX_FLIP || self->inkEffect != INK_NONE || !PS1DirectScreenOK(screen))
+        return false;
+    f += self->middleAnimator.frameID;
+    const int32 w = f->width, h = f->height;
+    const uint32 attr = f->ps1Attr, slot = attr >> 7, u = f->ps1U, v = f->ps1V;
+    if (w <= 0 || h <= 0 || attr == 0xFFFF || (attr & 0x40) || !u || u + w > 256 || v + h > 255 || g_ps1PalDiffs
+        || ((g_ps1FlipRectsGpu || g_ps1FlipRectsForce) && g_ps1FlipRectsOn))
+        return false;
+
+    const int32 sx = ((self->position.x + -0x80000 * (self->length != 1 ? self->length - 1 : 0)) >> 16) - screen->position.x;
+    int32 dx[2], y[2];
+    uint32 clut[2] = { 0, 0 };
+    bool32 flip[2], any = false, hit[2];
+    for (int32 k = 0; k < 2; ++k) {
+        flip[k] = (self->direction != FLIP_NONE) != k;
+        dx[k]   = flip[k] ? -w - f->pivotX : f->pivotX;
+        y[k]    = ((self->position.y + (k ? 0x150000 : -0x150000)) >> 16) - screen->position.y + f->pivotY;
+        hit[k]  = y[k] < screen->size.y && y[k] + h > 0;
+        if (hit[k]) {
+            const uint32 bank = PS1Direct_lineBank[y[k] < 0 ? 0 : y[k]];
+            clut[k]           = slot == 0x1FF ? (uint32)(240 << 6) : (slot % 20) | (496 + slot / 20) << 6;
+            if (bank)
+                clut[k] = bank == 1 && PS1Conveyor_BankClutFn ? PS1Conveyor_BankClutFn(attr, 1, false) : 0;
+            if (!clut[k])
+                return false;
+            any = true;
+        }
+    }
+    if (!any)
+        return true;
+
+    PS1Direct_FadeRestoreSlot(slot);
+    const uint32 page = (attr & 15) | (attr >> 4 & 1) << 4 | (attr >> 5 & 1) << 7;
+    uint32 *hdr = NULL, *p = NULL, *last = NULL;
+    for (int32 i = 0; i < self->length; ++i) {
+        for (int32 k = 0; k < 2; ++k) {
+            const int32 x = sx + 16 * i + dx[k];
+            if (!hit[k] || x >= screen->size.x || x + w <= 0)
+                continue;
+            PS1Direct_validDraw = true;
+            if (p && p > last) {
+                PS1Direct_SpanEnd(hdr, (int32)(p - hdr - 1), p);
+                p = NULL;
+            }
+            if (!p) {
+                p = PS1Direct_SpanBegin(192);
+                if (!p)
+                    continue; // (no room, counted by the chain)
+                last = p + 192 - 10;
+            }
+            else
+                *hdr = (uint32)(p - hdr - 1) << 24 | ((uint32)p & 0xFFFFFF);
+            hdr              = p;
+            const uint32 top = (uint32)y[k] << 16, low = (uint32)(y[k] + h) << 16;
+            if (flip[k]) {
+                p[1] = 0x2C808080;
+                p[2] = top | (uint16)x, p[3] = clut[k] << 16 | v << 8 | (u + w - 1);
+                p[4] = top | (uint16)(x + w), p[5] = page << 16 | v << 8 | (u - 1);
+                p[6] = low | (uint16)x, p[7] = (v + h) << 8 | (u + w - 1);
+                p[8] = low | (uint16)(x + w), p[9] = (v + h) << 8 | (u - 1);
+                p += 10;
+            }
+            else {
+                p[1] = 0xE1000000 | page, p[2] = 0x64808080, p[3] = top | (uint16)x, p[4] = clut[k] << 16 | v << 8 | u;
+                p[5] = (uint32)h << 16 | (uint32)w;
+                p += 6;
+            }
+#if PS1_PROFILE || PS1_PERF_HUD
+            g_ps1SpriteDraws = g_ps1SpriteDraws + 1;
+#endif
+        }
+    }
+    if (p)
+        PS1Direct_SpanEnd(hdr, (int32)(p - hdr - 1), p);
+    return true;
+}
+#endif
+
 void HangConveyor_DrawSprites(void)
 {
     RSDK_THIS(HangConveyor);
@@ -67,6 +156,9 @@ void HangConveyor_DrawSprites(void)
     drawPos.x += -0x80000 * (self->length != 1 ? self->length - 1 : 0);
     int32 dirStore = self->direction;
 
+#if defined RETRO_PS1_BUILD
+    if (!HangConveyor_PS1DrawBelt(self))
+#endif
     for (int32 i = 0; i < self->length; ++i) {
         self->direction = dirStore != FLIP_NONE;
         drawPos.y       = self->position.y - 0x150000;

@@ -31,7 +31,12 @@ void Fan_StaticUpdate(void)
         int32 offsetH = 0;
         int32 offsetV = 0;
 
+#if defined RETRO_PS1_BUILD // docs/perf/57 P32: the ones the body takes (Water.h)
+        Water->ps1ListWaters(Fan->classID);
+        WATER_PS1_FOREACH_CARRIER(water)
+#else
         foreach_active(Water, water)
+#endif
         {
             if (water->state == Water_State_BigBubble && water->activePlayers) {
                 foreach_active(Fan, fan)
@@ -140,6 +145,10 @@ void Fan_StaticUpdate(void)
             Vector2 range = { 0x400000, 0x400000 };
             foreach_active(Fan, fan)
             {
+#if defined RETRO_PS1_BUILD
+                if (!fan->state || fan->state == Fan_State_Stopped)
+                    continue;
+#endif
                 uint16 tile = RSDK.GetTile(Zone->fgLayer[1], fan->position.x >> 20, fan->position.y >> 20);
                 if (fan->state && fan->state != Fan_State_Stopped && tile == 0xFFFF && RSDK.CheckOnScreen(fan, &range))
                     ++count;

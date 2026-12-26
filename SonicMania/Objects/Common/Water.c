@@ -6,8 +6,107 @@
 // ---------------------------------------------------------------------
 
 #include "Game.h"
+#if defined RETRO_PS1_BUILD
+#include "../../../ps1/ps1_direct_sprite.h" // docs/perf/57 P32: the bubbles' words written here
+#endif
 
 ObjectWater *Water;
+
+#if defined RETRO_PS1_BUILD
+WaterPS1TypeGroup Water_PS1Pools; // Water.h
+
+__attribute__((optimize("O2"))) static void Water_PS1ListWaters(int32 classID)
+{
+    static uint16 pools[16], carriers[8];
+    static int32 last = 0x7FFFFFFF;
+    const bool32 same = classID > last;
+    last              = classID;
+    if (same)
+        return;
+    const uint16 waterID            = Water->classID;
+    const WaterPS1TypeGroup *group  = &Water_PS1TypeGroups[waterID];
+    const uint16 *slot = group->entries, *end = slot + group->entryCount;
+    int32 poolCount = 0, carrierCount = 0;
+    for (; slot < end; ++slot) {
+        const EntityWater *water = Water_PS1Entities[*slot];
+        if (water->classID != waterID)
+            continue;
+        if (water->type == WATER_POOL) {
+            if (poolCount < 16)
+                pools[poolCount] = *slot;
+            ++poolCount;
+        }
+        else if (water->activePlayers && water->state == Water_State_BigBubble) {
+            if (carrierCount < 8)
+                carriers[carrierCount] = *slot;
+            ++carrierCount;
+        }
+    }
+    Water_PS1Pools.entries = pools, Water_PS1Pools.entryCount = poolCount;
+    if (poolCount > 16)
+        Water_PS1Pools = *group;
+    Water->ps1Carriers.entries = carriers, Water->ps1Carriers.entryCount = carrierCount;
+    if (carrierCount > 8)
+        Water->ps1Carriers = *group;
+}
+
+// P32: DrawSprite's words for a bubble (FX_SCALE, INK_ADD: PS1DrawFrameRotozoom's quad with no rotation), one off the screen
+// left first. False: a case left out, DrawSprite draws it. Keep in step with PS1RozoClip / PS1RozoDraw (PS1Sprites.cpp)
+extern uint32 (*PS1Water_BankClutFn)(uint32 attr, int32 bank, bool32 invert) __asm__("_ZN4RSDK15g_ps1BankClutFnE");
+__attribute__((optimize("O2"))) static bool32 Water_PS1DrawBubble(const EntityWater *self)
+{
+    const RSDKScreenInfo *screen = &ScreenInfo[SceneInfo->currentScreenID];
+    const PS1EngineFrame *f      = (const PS1EngineFrame *)self->animator.frames;
+    if (!f || self->drawFX != FX_SCALE || self->inkEffect != INK_ADD || self->alpha <= 0 || self->scale.x <= 0 || self->scale.y <= 0
+        || !PS1DirectScreenOK(screen))
+        return false;
+    f += self->animator.frameID;
+    const int32 w = f->width, h = f->height;
+    if (w <= 0 || h <= 0)
+        return true;
+    const int32 x = (self->position.x >> 16) - screen->position.x, y = (self->position.y >> 16) - screen->position.y;
+    const int32 sclX = self->scale.x, sclY = self->scale.y;
+    const int32 l = f->pivotX * sclX, r = l + w * sclX, t = f->pivotY * sclY, b = t + h * sclY;
+    // the PC's box (a margin of 2 texels) sets validDraw, the quad's own is what the GPU could show
+    if (x + ((l - 2 * sclX) >> 9) >= screen->size.x || x + ((r + 2 * sclX) >> 9) <= 0 || y + ((t - 2 * sclY) >> 9) >= screen->size.y
+        || y + ((b + 2 * sclY) >> 9) <= 0)
+        return true;
+    const uint32 attr = f->ps1Attr, slot = attr >> 7, u = f->ps1U, v = f->ps1V;
+    const uint32 bank = PS1Direct_lineBank[y < 0 ? 0 : y >= screen->size.y ? screen->size.y - 1 : y];
+    if (attr == 0xFFFF || (attr & 0x40) || w > 256 || h > 256 || sclX > 0x400 || sclY > 0x400 || bank > 1 || (bank && !PS1Water_BankClutFn)
+        || (!bank && g_ps1PalDiffs))
+        return false;
+    const int32 x0 = x + (l >> 9), x1 = x + (r >> 9), y0 = y + (t >> 9), y1 = y + (b >> 9);
+    if (x0 >= screen->size.x || x1 < 0 || y0 >= screen->size.y || y1 < 0) {
+        PS1Direct_validDraw = true;
+        return true;
+    }
+    uint32 clut = slot == 0x1FF ? (uint32)(240 << 6) : (slot % 20) | (496 + slot / 20) << 6;
+    PS1Direct_FadeRestoreSlot(slot);
+    if (bank) {
+        clut = PS1Water_BankClutFn(attr, 1, false);
+        if (!clut)
+            return false;
+    }
+    PS1Direct_validDraw = true;
+    uint32 *wr = PS1Direct_SpanBegin(10);
+    if (!wr)
+        return true;
+    const uint32 mod = (uint32)((self->alpha > 0xFF ? 0xFF : self->alpha) + 1) >> 1;
+    const uint32 page = (attr & 15) | (attr >> 4 & 1) << 4 | (attr >> 5 & 1) << 7 | 1 << 5;
+    const uint32 uR = (uint8)(u + w - 1), vT = v << 8, vB = (uint32)(uint8)(v + h - 1) << 8, top = (uint32)y0 << 16, low = (uint32)y1 << 16;
+    wr[1] = 0x2E000000 | mod | mod << 8 | mod << 16;
+    wr[2] = top | (uint16)x0, wr[3] = clut << 16 | vT | u;
+    wr[4] = top | (uint16)x1, wr[5] = page << 16 | vT | uR;
+    wr[6] = low | (uint16)x0, wr[7] = vB | u;
+    wr[8] = low | (uint16)x1, wr[9] = vB | uR;
+    PS1Direct_SpanEnd(wr, 9, wr + 10);
+#if PS1_PROFILE || PS1_PERF_HUD
+    g_ps1SpriteDraws = g_ps1SpriteDraws + 1;
+#endif
+    return true;
+}
+#endif
 
 void Water_Update(void)
 {
@@ -20,6 +119,9 @@ void Water_LateUpdate(void) {}
 
 void Water_StaticUpdate(void)
 {
+#if defined RETRO_PS1_BUILD
+    Water_PS1ListWaters(Water->classID);
+#endif
     EntityPauseMenu *pauseMenu = RSDK_GET_ENTITY(SLOT_PAUSEMENU, PauseMenu);
 
     if (pauseMenu->classID != PauseMenu->classID) {
@@ -243,6 +345,9 @@ void Water_Create(void *data)
 
 void Water_StageLoad(void)
 {
+#if defined RETRO_PS1_BUILD
+    Water->ps1ListWaters = Water_PS1ListWaters;
+#endif
     Water->active = ACTIVE_ALWAYS;
 
     Water->aniFrames = RSDK.LoadSpriteAnimation("Global/Water.bin", SCOPE_STAGE);
@@ -407,7 +512,11 @@ void Water_State_Water(void)
         if (canEnterWater) {
             EntityWater *currentPool = NULL;
             uint16 underwater        = 0;
+#if defined RETRO_PS1_BUILD
+            WATER_PS1_FOREACH_POOL(pool)
+#else
             foreach_active(Water, pool)
+#endif
             {
                 if (pool->type == WATER_POOL) {
                     if (RSDK.CheckObjectCollisionTouchBox(pool, &pool->hitbox, player, &Water->hitboxPoint)) {
@@ -602,7 +711,9 @@ void Water_State_Water(void)
 
                             case 1800:
                                 player->deathType = PLAYER_DEATH_DROWN;
+#if !defined RETRO_PS1_BUILD // (NULL here: foreach_active has ended)
                                 if (!pool)
+#endif
                                     player->drawGroup = Zone->playerDrawGroup[1];
                                 playAlertSfx = true;
                                 break;
@@ -652,6 +763,9 @@ void Water_State_Splash(void)
         destroyEntity(self);
 }
 
+#if defined RETRO_PS1_BUILD
+__attribute__((optimize("O2")))
+#endif
 void Water_HandleBubbleMovement(void)
 {
     RSDK_THIS(Water);
@@ -677,7 +791,7 @@ void Water_HandleBubbleMovement(void)
     if (self->position.y < Water->waterLevel) {
         bool32 inWater = false;
 #if defined RETRO_PS1_BUILD
-        WATER_PS1_FOREACH_ACTIVE(pool)
+        WATER_PS1_FOREACH_POOL(pool)
 #else
         foreach_active(Water, pool)
 #endif
@@ -739,6 +853,9 @@ void Water_PopBigBubble(EntityWater *self, bool32 jumpedOut)
     }
 }
 
+#if defined RETRO_PS1_BUILD
+__attribute__((optimize("O2")))
+#endif
 void Water_State_Bubble(void)
 {
     RSDK_THIS(Water);
@@ -795,8 +912,13 @@ void Water_State_Bubble(void)
             foreach_active(Player, player)
             {
                 if (Player_CheckValidState(player) || player->state == Player_State_FlyToPlayer) {
+#if defined RETRO_PS1_BUILD // (the search of every Water last: it changes nothing)
+                    if (player->shield != SHIELD_BUBBLE && player->underwater && player->position.x >= self->position.x - TO_FIXED(16)
+                        && player->position.x <= self->position.x + TO_FIXED(16) && !Water_GetPlayerBubble(player)) {
+#else
                     if (player->shield != SHIELD_BUBBLE && player->underwater && !Water_GetPlayerBubble(player)
                         && player->position.x >= self->position.x - TO_FIXED(16) && player->position.x <= self->position.x + TO_FIXED(16)) {
+#endif
 
                         bool32 inWater = false;
                         if (player->animator.animationID == ANI_FAN) {
@@ -913,12 +1035,20 @@ EntityWater *Water_GetPlayerBubble(EntityPlayer *player)
 {
     int32 playerID = RSDK.GetEntitySlot(player);
 
+#if defined RETRO_PS1_BUILD
+    WATER_PS1_FOREACH_ACTIVE(water)
+    {
+        if (water->state == Water_State_BigBubble && ((1 << playerID) & water->activePlayers))
+            return water;
+    }
+#else
     foreach_active(Water, water)
     {
         if (water->state == Water_State_BigBubble && ((1 << playerID) & water->activePlayers)) {
             foreach_return water;
         }
     }
+#endif
     return NULL;
 }
 
@@ -1129,7 +1259,7 @@ void Water_State_Bubbler(void)
         self->visible = true;
 
 #if defined RETRO_PS1_BUILD
-    WATER_PS1_FOREACH_ACTIVE(pool)
+    WATER_PS1_FOREACH_POOL(pool)
 #else
     foreach_active(Water, pool)
 #endif
@@ -1203,7 +1333,7 @@ void Water_State_Countdown(void)
     }
     else {
 #if defined RETRO_PS1_BUILD
-        WATER_PS1_FOREACH_ACTIVE(pool)
+        WATER_PS1_FOREACH_POOL(pool)
 #else
         foreach_active(Water, pool)
 #endif
@@ -1372,6 +1502,10 @@ void Water_Draw_Bubble(void)
 {
     RSDK_THIS(Water);
 
+#if defined RETRO_PS1_BUILD
+    if (Water_PS1DrawBubble(self))
+        return;
+#endif
     RSDK.DrawSprite(&self->animator, NULL, false);
 }
 

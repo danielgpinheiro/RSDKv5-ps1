@@ -94,7 +94,7 @@ int32 Gondola_GetWaterLevel(void)
 
     if (self->position.y < Water->waterLevel) {
 #if defined RETRO_PS1_BUILD
-        WATER_PS1_FOREACH_ACTIVE(water)
+        WATER_PS1_FOREACH_POOL(water)
 #else
         foreach_active(Water, water)
 #endif

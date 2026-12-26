@@ -406,6 +406,16 @@ def stubs(argv):
             if wanted(u, d):
                 stubbed.add(u)
         # data a resident object would need from an overlay: not supported (pointer variables are resident)
+    # MA-241: nor data another overlay names (Fan.c, in folders without Water.c, naming a Water.c variable: every overlay's
+    # references then bind to the jump stub, whose code the owner writes over)
+    data = set()
+    for fo in folders:
+        for line in run([NM, '--defined-only', '-g'] + objs_of(fo)).splitlines():
+            p = line.split()
+            if len(p) == 3 and p[1] in 'BCDGRS' and p[2] in stubbed:
+                data.add(p[2])
+    if data:
+        sys.exit('gen_overlays: variables an overlay lacks, named there (a jump stub would stand for them): %s' % ' '.join(sorted(data)))
     stubbed = sorted(stubbed)
     index = {s: i for i, s in enumerate(stubbed)}
     # resident symbols only overlays use: --gc-sections would drop them from the resident link; they become roots

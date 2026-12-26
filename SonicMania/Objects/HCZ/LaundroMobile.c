@@ -1429,6 +1429,14 @@ void LaundroMobile_StateOutro_ExitHCZ(void)
 }
 #endif
 
+#if defined RETRO_PS1_BUILD
+// P32: the water bank's colours change inside the draw phase only here: PS1BankClut.cpp's copies of them start over
+extern uint32 g_ps1ClutCopyGen;
+#define LAUNDRO_PS1_BANK1_CHANGED() ++g_ps1ClutCopyGen
+#else
+#define LAUNDRO_PS1_BANK1_CHANGED()
+#endif
+
 void LaundroMobile_Draw_Boss(void)
 {
     RSDK_THIS(LaundroMobile);
@@ -1436,6 +1444,7 @@ void LaundroMobile_Draw_Boss(void)
     if (PS1_FLICK(LaundroMobile->invincibilityTimer)) {
         RSDK.SetPaletteEntry(0, 128, 0xE0E0E0);
         RSDK.SetPaletteEntry(1, 128, 0xE0E0E0);
+        LAUNDRO_PS1_BANK1_CHANGED();
     }
 
     Vector2 drawPos;
@@ -1466,6 +1475,7 @@ void LaundroMobile_Draw_Boss(void)
 
     RSDK.SetPaletteEntry(0, 128, 0x000000);
     RSDK.SetPaletteEntry(1, 128, 0x000000);
+    LAUNDRO_PS1_BANK1_CHANGED();
 }
 
 void LaundroMobile_Draw_Boss_Destroyed(void)
@@ -1475,6 +1485,7 @@ void LaundroMobile_Draw_Boss_Destroyed(void)
     if (PS1_FLICK(LaundroMobile->invincibilityTimer)) {
         RSDK.SetPaletteEntry(0, 128, 0xE0E0E0);
         RSDK.SetPaletteEntry(1, 128, 0xE0E0E0);
+        LAUNDRO_PS1_BANK1_CHANGED();
     }
 
     for (int32 r = 0; r < 4; ++r) {
@@ -1524,6 +1535,7 @@ void LaundroMobile_Draw_Boss_Destroyed(void)
     self->direction = FLIP_NONE;
     RSDK.SetPaletteEntry(0, 128, 0x000000);
     RSDK.SetPaletteEntry(1, 128, 0x000000);
+    LAUNDRO_PS1_BANK1_CHANGED();
 }
 
 void LaundroMobile_StateBomb_Spawner(void)
