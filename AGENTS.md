@@ -65,7 +65,7 @@ History: "Resumed 2026-09-28" (the review after Sonic 2) and the superseded "His
   **out of the plan** since 2026-10-26 (user: "Remove mods consoles phase for now"). No ps1-mods builds, discs, merges or
   builder `mods` exports; the branch stays untouched and unmerged. `build/dist_mods/` was deleted 2026-10-15.
 - Builder: public github.com/danielgpinheiro/Sonic-Mania-PS1-ISO-Builder (`../Sonic-Mania-PS1-ISO-Builder`), main
-  `261a0c3` pushed 2026-12-25 (executable from `f9ef7ccb`; image SHA-256 `405d8280…`, FFmpeg 9.1; `CHANGELOG.md`). `build/gfx` is not
+  `c59e7a3` pushed 2026-12-26 (executable from `eceac85f`; image SHA-256 `b1a3961f…`, FFmpeg 9.1; `CHANGELOG.md`). `build/gfx` is not
   rebuilt by `make disc` / `make dist`: after a change in `tools/gfx/` run `make gfx` first, or the disc carries old sprites. Its branch `mods` (`2533da0`) is local, never
   pushed. Refresh with `tools/export_builder.sh` (natural EXE only); publishing needs the user's OK.
 
