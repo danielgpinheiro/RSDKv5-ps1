@@ -20,7 +20,7 @@ Self-check: each rewritten file is read back with the raw rule and its blocks co
 the rest of the file must be byte-identical.
 Usage: data_disc.py [SRC_DATA] [ISO_ROOT]   (defaults ../SonicMania_Extracted/Data build/iso)
 """
-import os, shutil, struct, sys, zlib
+import multiprocessing, os, shutil, struct, sys, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..'))
@@ -105,8 +105,17 @@ def walk_scene(r):
 # 7b.3c: a layer's chunk index is a table of segments (u16 each: SEG chunk indices in a row, the row padded with chunk 0)
 # into one pool of the scene's distinct segments (SEG u16 each; segment 0 = chunk 0 everywhere), the third block after the
 # layers: FBZ2's three 1008x496 layers 187 -> ~94 KB (mostly empty or repeated spans). Writes copy a shared segment first.
+# MA-244: each pool block comes after a u16, its entries for the scene's own writes (RSDK.SetTile / CopyTileLayer; a write past
+# them is dropped): what a stage's objects write at most, counted on the scene's tiles (docs/regression/44).
 CHUNK = 4
 SEG = 8
+PRIVATE_DEFAULT = (128, 256, 64)  # chunks, rows, segments
+PRIVATE_POOLS = {  # (everything that breaks, broken in one visit: tests/host/test_mania_tile_pools.py counts it)
+    ('GHZ', '1'): (128, 288, 64),  # the ledges and walls: 104 / 271 / 45
+    ('GHZ', '2'): (160, 384, 80),  # 146 / 363 / 71
+    ('PSZ2', '2'): (272, 528, 144),  # and the petal piles: 263 / 510 / 132
+    ('SSZ2', '2'): (256, 560, 64),  # Giga Metal: the fight moves 6 rows of 256 tiles, its end copies 8 more: 231 / 531 / 33
+}
 
 
 def layer_shift(size):
@@ -121,7 +130,7 @@ def raw_block(data):
     return struct.pack('<I', len(data) + 4) + struct.pack('>I', len(data)) + data
 
 
-def chunk_scene(data):
+def chunk_scene(data, private=PRIVATE_DEFAULT):
     """The raw-block scene (convert_blocks' output) with chunked layouts. Returns (bytes, chunk count)."""
     r = raw_blocks(data)
     assert r.bytes(4) == b'SCN\0'
@@ -179,10 +188,11 @@ def chunk_scene(data):
                 rows.append(k)
             chunks.append(row_ids[k])
     assert chunks[:CHUNK] == [0] * CHUNK and len(rows) < 0xFF00, 'row pool too big for u16 indices with room for private rows'
-    out += raw_block(struct.pack('<%dH' % len(chunks), *chunks))
-    out += raw_block(b''.join(struct.pack('<4H', *k) for k in rows))
+    assert len(pool) + private[0] < 0x10000 and len(rows) + private[1] < 0x10000 and len(segs) + private[2] < 0x10000
+    out += struct.pack('<H', private[0]) + raw_block(struct.pack('<%dH' % len(chunks), *chunks))
+    out += struct.pack('<H', private[1]) + raw_block(b''.join(struct.pack('<4H', *k) for k in rows))
     assert len(segs) < 0xFF00, 'segment pool too big for u16 indices with room for private segments'
-    out += raw_block(b''.join(struct.pack('<%dH' % SEG, *k) for k in segs))
+    out += struct.pack('<H', private[2]) + raw_block(b''.join(struct.pack('<%dH' % SEG, *k) for k in segs))
     out += data[r.p:]
     return bytes(out), len(pool), len(rows), len(segs)
 
@@ -199,7 +209,8 @@ def objects_first(data):
         for _ in range(r.u16()):
             r.u16(); r.u16(); r.u8(); r.u8()
         r.compressed(); r.compressed()
-    r.compressed(); r.compressed(); r.compressed()  # the chunk, row and segment pools
+    for _ in range(3):  # the chunk, row and segment pools
+        r.u16(); r.compressed()
     return data[:head] + data[r.p:] + data[head:r.p]
 
 
@@ -239,6 +250,92 @@ def objects_section(data):
     return start, objs
 
 
+def emit_objects(data, start, objs):
+    """data (a raw-block scene) with its objects section (at `start`) written again from `objs`."""
+    out = bytearray(data[:start])
+    out.append(len(objs))
+    for h, vars_, ents in objs:
+        out += h + bytes([len(vars_) + 1])
+        for vh, vt in vars_:
+            out += vh + bytes([vt])
+        out += struct.pack('<H', len(ents))
+        for slot, x, y, vals in ents:
+            out += struct.pack('<Hii', slot, x, y) + b''.join(vals)
+    return bytes(out)
+
+
+def bake_layer_copies(data):
+    """The raw-block scene with the stage-load tile copies done (F.LAYER_COPIES, MA-242), and how many tiles they set."""
+    r = raw_blocks(data)
+    assert r.bytes(4) == b'SCN\0'
+    r.bytes(16); r.string(); r.u8()
+    layers, at = [], []
+    for _ in range(r.u8()):
+        r.u8()
+        name = r.string()
+        r.u8(); r.u8()
+        xsize, ysize = r.u16(), r.u16()
+        r.u16(); r.u16()
+        for _ in range(r.u16()):
+            r.u16(); r.u16(); r.u8(); r.u8()
+        r.compressed()
+        layout = r.compressed()
+        layers.append((name, xsize, ysize, struct.unpack('<%dH' % (xsize * ysize), layout)))
+        at.append(r.p - len(layout))
+    out, n = bytearray(data), 0
+    for i, tiles in F.apply_layer_copies(layers).items():
+        out[at[i]:at[i] + 2 * len(tiles)] = struct.pack('<%dH' % len(tiles), *tiles)
+        n += sum(a != b for a, b in zip(tiles, layers[i][3]))
+    return bytes(out), n
+
+
+# MA-243 / MA-242: scene entities another object reaches by slot, wherever the cameras are: the engine must not keep them as
+# dormant records (the other object would read and write an empty slot). Their file slot carries PIN_SLOT
+# (RSDK/Scene/PS1/PS1Entities.cpp PS1SceneEntitiesPlace).
+#   childCount (Platform and others, docs/ports/mania/32 7b; the engine read it until MA-243): they move or read the next slots.
+#   numChildren: the same under another name; DCEvent (HCZ1's collapsing shaft) moves its next slots down with the shaft.
+#   FarPlane (MMZ1): every entity inside its box at `origin` (FarPlane_SetupEntities' test) is drawn and updated with it.
+PIN_SLOT = 0x8000
+CHILD_VARS = ('childCount', 'numChildren')
+SIGNED = (3, 4, 5, 6)  # VAR_INT8, INT16, INT32, ENUM
+
+
+def pin_entities(data, filters=(3,)):
+    """The raw-block scene with PIN_SLOT set on those entities, and how many. filters: the mode filters the scene list starts
+    this scene with (the children of an entity are the next slots after that mode's compaction)."""
+    start, objs = objects_section(data)
+    by = {o[0]: o for o in objs}
+
+    def var(o, e, name):
+        return next((v for (vh, _), v in zip(o[1], e[3]) if vh == F.name_hash(name)), None)
+
+    plane = by.get(F.name_hash('FarPlane'))
+    pinned = set()
+    for scene_filter in filters:
+        def present(o, e):
+            f = var(o, e, 'filter')
+            return (f[0] if f is not None else 0xFF) & scene_filter
+
+        here = sorted(((e[0], o, e) for o in objs for e in o[2] if present(o, e)), key=lambda t: t[0])  # the compacted slots
+        for i, (_, o, e) in enumerate(here):
+            for (vh, vt), v in zip(o[1], e[3]):
+                if vh in map(F.name_hash, CHILD_VARS):
+                    n = int.from_bytes(v, 'little', signed=vt in SIGNED)
+                    pinned |= {t[0] for t in here[i + 1:i + 1 + max(n, 0)]}
+        for e in plane[2] if plane else []:
+            if present(plane, e):
+                (ox, oy), (sx, sy) = (struct.unpack('<ii', var(plane, e, n)) for n in ('origin', 'size'))
+                pinned |= {s for s, _, x in here if abs(ox - x[1]) < sx and abs(oy - x[2]) < sy}
+    if not pinned:
+        return data, 0
+    for o in objs:
+        for e in o[2]:
+            assert e[0] < PIN_SLOT
+            if e[0] in pinned:
+                e[0] |= PIN_SLOT
+    return emit_objects(data, start, objs), len(pinned)
+
+
 def bake_relations(data, scene_filter=3):
     """The scene with the PS1's baked relations (see above); unchanged if it has none."""
     start, objs = objects_section(data)
@@ -274,16 +371,7 @@ def bake_relations(data, scene_filter=3):
                 v = 1
         e[3].append(bytes([v]))
         low += v
-    out = bytearray(data[:start])
-    out.append(len(objs))
-    for h, vars_, ents in objs:
-        out += h + bytes([len(vars_) + 1])
-        for vh, vt in vars_:
-            out += vh + bytes([vt])
-        out += struct.pack('<H', len(ents))
-        for slot, x, y, vals in ents:
-            out += struct.pack('<Hii', slot, x, y) + b''.join(vals)
-    return bytes(out), low
+    return emit_objects(data, start, objs), low
 
 
 def unchunk_check(orig_raw, chunked):
@@ -305,7 +393,7 @@ def unchunk_check(orig_raw, chunked):
         assert dims[0] == dims[1]
         assert r0.compressed() == r1.compressed()
         pending.append((dims[0], r0.compressed(), r1.compressed()))
-    pool, rows, segs = r1.compressed(), r1.compressed(), r1.compressed()
+    pool, rows, segs = [(r1.u16(), r1.compressed())[1] for _ in range(3)]
     assert r0.d[r0.p:] == r1.d[r1.p:], 'objects section changed'
     for (xsize, ysize), layout, index in pending:
         if not (xsize or ysize):
@@ -532,6 +620,27 @@ def gif_palette(src):
     return bytes(pal)
 
 
+def convert_scene(job):
+    """One scene: (log lines, blocks, chunks, pool bytes, bytes written)."""
+    s, d, name, filters, private = job
+    log = []
+    out, b = convert_blocks(s, walk_scene)
+    out, baked = bake_relations(out)
+    if baked:
+        log.append('data_disc: %s: %d CircleBumpers baked low (ShopWindow)' % (name, baked))
+    out, pinned = pin_entities(out, filters)
+    out, copied = bake_layer_copies(out)
+    if pinned or copied:
+        log.append('data_disc: %s: %d entities kept awake (reached by slot), %d tiles copied between layers' % (name, pinned, copied))
+    chunked, chunks, nrows, nsegs = chunk_scene(out, private)
+    unchunk_check(out, chunked)
+    ordered = objects_first(chunked)
+    assert len(ordered) == len(chunked)
+    with open(d, 'wb') as f:
+        f.write(ordered)
+    return log, b, chunks, 8 * (chunks + nrows) + 2 * SEG * nsegs, len(ordered)
+
+
 def main():
     a = sys.argv[1:]
     src = os.path.abspath(a[0] if a else F.data_root())
@@ -541,6 +650,12 @@ def main():
         shutil.rmtree(dst)
     n = {'copied': 0, 'scene': 0, 'tileconfig': 0, 'blocks': 0, 'pal': 0, 'skipped': 0}
     size_in = size_out = 0
+    scenes = []
+    filters = {}  # (folder, scene id) -> the mode filters the scene list has for it (0 = all; Encore's is not in the port)
+    for c in F.read_gameconfig(os.path.join(src, 'Game', 'GameConfig.bin'))['categories']:
+        for sc in c['scenes']:
+            filters.setdefault((sc['folder'], sc['id']), set()).add(sc['filter'] or 0xFF)
+    filters = {k: v - {5} or {5} for k, v in filters.items()}
     for dirpath, _, files in os.walk(src):
         rel = os.path.relpath(dirpath, src)
         for f in sorted(files):
@@ -562,17 +677,9 @@ def main():
             os.makedirs(os.path.dirname(d), exist_ok=True)
             size_in += os.path.getsize(s)
             if top == 'Stages' and f.startswith('Scene') and ext == '.bin':
-                out, b = convert_blocks(s, walk_scene)
-                out, baked = bake_relations(out)
-                if baked:
-                    print('data_disc: %s: %d CircleBumpers baked low (ShopWindow)' % (os.path.relpath(s, src), baked))
-                chunked, chunks, nrows, nsegs = chunk_scene(out)
-                unchunk_check(out, chunked)
-                ordered = objects_first(chunked)
-                assert len(ordered) == len(chunked)
-                open(d, 'wb').write(ordered); n['scene'] += 1; n['blocks'] += b
-                n['chunks'] = max(n.get('chunks', 0), chunks)
-                n['pool'] = max(n.get('pool', 0), 8 * (chunks + nrows) + 2 * SEG * nsegs)
+                key = (os.path.basename(rel), f[5:-4])
+                scenes.append((s, d, os.path.relpath(s, src), filters.get(key, (3,)), PRIVATE_POOLS.get(key, PRIVATE_DEFAULT)))
+                continue  # (after the walk, on every core)
             elif top == 'Game' and f == 'GameConfig.bin':
                 out, kept, dropped = convert_gameconfig(s)
                 open(d, 'wb').write(out); n['copied'] += 1
@@ -632,6 +739,14 @@ def main():
             else:
                 shutil.copyfile(s, d); n['copied'] += 1
             size_out += os.path.getsize(d)
+    with multiprocessing.Pool() as pool:
+        for log, b, chunks, pool_bytes, size in pool.imap(convert_scene, scenes, 1):  # (in order: the same log every time)
+            for line in log:
+                print(line)
+            n['scene'] += 1; n['blocks'] += b
+            n['chunks'] = max(n.get('chunks', 0), chunks)
+            n['pool'] = max(n.get('pool', 0), pool_bytes)
+            size_out += size
     print('data_disc: scene layouts as 4x4-tile chunk indices in segments + segment, chunk and row pools per scene (largest %d chunks, '
           'largest pools %d bytes, every tile self-checked)' % (n.get('chunks', 0), n.get('pool', 0)))
     print('data_disc: %(scene)d scenes + %(tileconfig)d tile configs rewritten (%(blocks)d blocks raw, self-checked), '

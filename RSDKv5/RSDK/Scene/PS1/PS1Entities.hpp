@@ -125,8 +125,6 @@ void PS1SceneObjectVar(uint16 offset, uint8 type, uint16 len);     // 7b: its ne
 void PS1SceneEntityBegin(uint16 fileSlot, uint16 classID, int32 x, int32 y);
 void PS1SceneEntityVar(uint16 offset, uint8 type, const void *data, uint16 len);
 void PS1SceneEntitiesPlace();
-// 7b: class `classID` has a "childCount" variable at `offset` (the slots after such an entity never go dormant)
-void PS1SceneChildVar(uint16 classID, uint16 offset, uint8 type);
 
 // 7b (choice 113): dormant entities (ps1_limits.h PS1DormantSpec). The update passes call this first (after the cameras'
 // union): it creates the dormant entities the cameras' boxes (grown by the class range + a margin) reach and returns to

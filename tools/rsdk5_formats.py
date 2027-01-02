@@ -125,6 +125,30 @@ def read_stageconfig(path):
     return s
 
 
+# Tile copies a stage makes at load, done when the disc is built on the PS1 (docs/regression/44 MA-242): MMZ1's far plane (the
+# half-size route behind the level) is empty in the scene file and FarPlane_StageLoad copies rows 192-399 of FG Low into it,
+# 213K tiles: the engine's pools for tile writes hold a few hundred, the rest were dropped. (destination, source, x, y, w, h)
+LAYER_COPIES = (('Far Plane', 'FG Low', 0, 192, 1024, 208),)
+
+
+def apply_layer_copies(layers):
+    """layers: [(name, xsize, ysize, tiles)]. Returns {layer index: new tiles} for the copies this scene needs (RSDK
+    CopyTileLayer's clamping)."""
+    by = {n.rstrip('\0'): i for i, (n, _, _, _) in enumerate(layers)}
+    out = {}
+    for dst, src, x0, y0, w, h in LAYER_COPIES:
+        if dst not in by or src not in by:
+            continue
+        _, dw, dh, dt = layers[by[dst]]
+        _, sw, sh, st = layers[by[src]]
+        t = list(out.get(by[dst], dt))
+        w, h = min(w, dw - x0, sw - x0), min(h, dh - y0, sh - y0)
+        for y in range(y0, y0 + h):
+            t[y * dw + x0:y * dw + x0 + w] = st[y * sw + x0:y * sw + x0 + w]
+        out[by[dst]] = tuple(t)
+    return out
+
+
 def read_scene(path, names=()):
     """names: object names whose hashes may appear (global + stage objects), to label the objects."""
     r = R(open(path, 'rb').read())
@@ -146,6 +170,8 @@ def read_scene(path, names=()):
         L['line_scroll'] = line_scroll  # scroll-info index per pixel row
         L['tiles'] = struct.unpack('<%dH' % (L['xsize'] * L['ysize']), layout)
         layers.append(L)
+    for i, t in apply_layer_copies([(L['name'], L['xsize'], L['ysize'], L['tiles']) for L in layers]).items():
+        layers[i]['tiles'] = t
     objects = []
     for _ in range(r.u8()):
         h = r.bytes(16)

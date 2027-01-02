@@ -461,12 +461,6 @@ RecLayout *s_curLayout = NULL;
 inline const RecLayout *LayoutOf(const SceneRec *r) { return r->classID < TYPE_COUNT ? s_classLayout[r->classID] : NULL; }
 inline uint32 RecBytes(const SceneRec *r) { return Align4(sizeof(SceneRec) + r->payloadLen); }
 
-// 7b: the classes with a "childCount" variable (PS1SceneChildVar) and the slots their entities' counts cover
-#define PS1_CHILD_VARS 8
-uint16 s_childClass[PS1_CHILD_VARS], s_childOffset[PS1_CHILD_VARS];
-int32 s_childVars = 0;
-uint32 s_noDormant[(ENTITY_COUNT + 31) / 32];
-
 // A record's variables (its class's layout, the raw bytes) into an entity block of `cap` bytes, as the stock loader
 // writes them
 __attribute__((noinline)) void ApplyPayload(EntityBase *e, uint32 cap, const SceneRec *r)
@@ -657,29 +651,6 @@ __attribute__((noinline)) void SortRecs(DormRec *r, int32 n)
     }
 }
 
-// A record's childCount value (its class's variable), 0 if it has none
-__attribute__((noinline)) int32 ChildCount(const SceneRec *r)
-{
-    const RecLayout *l = LayoutOf(r);
-    for (int32 c = 0; l && !l->hasString && c < s_childVars; ++c) {
-        if (s_childClass[c] != r->classID)
-            continue;
-        const uint8 *q = (const uint8 *)(r + 1);
-        for (int32 i = 0; i < l->n; q += l->v[i].len, ++i) {
-            if (l->v[i].offset != s_childOffset[c])
-                continue;
-            int32 v = 0;
-            memcpy(&v, q, l->v[i].len < 4 ? l->v[i].len : 4);
-            if (l->v[i].len == 1 && l->v[i].type == VAR_INT8)
-                v = (int8)v;
-            else if (l->v[i].len == 2 && l->v[i].type == VAR_INT16)
-                v = (int16)v;
-            return v;
-        }
-    }
-    return 0;
-}
-
 inline bool HasString(const SceneRec *r)
 {
     const RecLayout *l = LayoutOf(r);
@@ -687,12 +658,14 @@ inline bool HasString(const SceneRec *r)
 }
 } // namespace
 
+// Set on the file slot (tools/data_disc.py pin_entities): another object reaches this entity by slot from anywhere (the
+// slots a "childCount" covers, as 7b; MA-243 HCZ1's DCEvent children, MA-242 MMZ1's far plane): never a dormant record
+#define PS1_SCENE_PINNED    0x8000
 #define PS1_SCENE_FILESLOTS (2 * SCENEENTITY_COUNT) // stock: < SCENEENTITY_COUNT main list, then the temp list
 
 void RSDK::PS1SceneEntitiesBegin()
 {
     PS1StorageTailRelease(DATASET_STG); // (a load that never reached PS1SceneEntitiesPlace)
-    s_childVars  = 0;
     s_blockCount = 0;
     s_rec        = NULL;
     s_recSize = s_recUsed = 0;
@@ -814,8 +787,8 @@ void RSDK::PS1SceneEntitiesPlace()
     for (int32 b = 0; b < s_blockCount; ++b) {
         for (uint32 p = s_blockStart[b]; p < s_blockUsed[b];) {
             SceneRec *r = (SceneRec *)(s_blocks[b] + p);
-            if (r->fileSlot < PS1_SCENE_FILESLOTS)
-                index[r->fileSlot] = r;
+            if ((r->fileSlot & ~PS1_SCENE_PINNED) < PS1_SCENE_FILESLOTS)
+                index[r->fileSlot & ~PS1_SCENE_PINNED] = r;
             else
                 g_ps1EntitiesDropped = g_ps1EntitiesDropped + 1;
             p += RecBytes(r);
@@ -854,7 +827,6 @@ void RSDK::PS1SceneEntitiesPlace()
         else
             candidates = 0; // (no room: nothing goes dormant in this scene)
     }
-    memset(s_noDormant, 0, sizeof(s_noDormant));
     s_dUniques       = 0;
     const SceneRec *layoutRec[PS1_DORMANT_SPECS] = {};
     uint8 layoutN[PS1_DORMANT_SPECS]             = {};
@@ -881,12 +853,9 @@ void RSDK::PS1SceneEntitiesPlace()
         int32 slot = RESERVE_ENTITY_COUNT + placed;
         if (r->classID) {
             uint32 classBytes = SceneCap(r->classID);
-            // 7b: the slots this entity's childCount covers stay entities
-            int32 children = s_childVars ? ChildCount(r) : 0;
-            for (int32 c = slot + 1; c <= slot + children && c < ENTITY_COUNT; ++c) s_noDormant[c >> 5] |= 1u << (c & 31);
             uint8 spec = candidates && r->classID < TYPE_COUNT ? s_classSpec[r->classID] : 0;
             uint32 raw = r->payloadLen; // (one layout per class: every record of a class has it)
-            if (spec && !((s_noDormant[slot >> 5] >> (slot & 31)) & 1) && !HasString(r)) {
+            if (spec && !(r->fileSlot & PS1_SCENE_PINNED) && !HasString(r)) {
                 EntityBase *pre = (EntityBase *)s_dScratch;
                 FillEntity(pre, classBytes, r);
                 if (ps1DormantSpecs[spec - 1].eligible(pre)) {
@@ -1151,19 +1120,6 @@ void RSDK::PS1SceneEntitiesPlace()
     PS1StorageTailRelease(DATASET_STG);
     s_blockCount = 0;
     s_rec        = NULL;
-}
-
-void RSDK::PS1SceneChildVar(uint16 classID, uint16 offset, uint8 type)
-{
-    (void)type;
-    for (int32 c = 0; c < s_childVars; ++c)
-        if (s_childClass[c] == classID)
-            return;
-    if (s_childVars < PS1_CHILD_VARS) {
-        s_childClass[s_childVars]  = classID;
-        s_childOffset[s_childVars] = offset;
-        ++s_childVars;
-    }
 }
 
 // ---- 7b: dormant entities at run time ----

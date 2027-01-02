@@ -105,7 +105,9 @@ void FarPlane_StageLoad(void)
 #endif
             RSDK.SetLimitedFade(4, 0, 3, 96, 128, 143);
 
+#if !defined RETRO_PS1_BUILD // MA-242: done when the disc is built (tools/rsdk5_formats.py LAYER_COPIES): past the PS1's tile write pools
         RSDK.CopyTileLayer(FarPlane->layerID, 0, 192, Zone->fgLayer[0], 0, 192, 1024, 208);
+#endif
 
         for (int32 s = 0; s < PLAYER_COUNT; ++s) {
             Zone->cameraBoundsB[s] -= 2048;

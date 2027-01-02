@@ -86,10 +86,7 @@ volatile uint32 RSDK::g_ps1ChunkOverflow     = 0;
 volatile uint32 RSDK::g_ps1ChunkPrivatePeak  = 0;
 
 #define PS1_CHUNK_BYTES   (4 * sizeof(uint16)) // 7b.3: 4 row indices
-#define PS1_CHUNK_PRIVATE (128) // chunks for writes per scene (1 KB): GHZ1 play uses 6 (g_ps1ChunkPrivatePeak)
-#define PS1_ROW_PRIVATE   (256) // rows for writes per scene (2 KB)
 #define PS1_ROW_BYTES     (4 * sizeof(uint16))
-#define PS1_SEG_PRIVATE   (64) // segments for writes per scene (1 KB)
 #define PS1_SEG_BYTES     (8 * sizeof(uint16))
 
 namespace
@@ -114,20 +111,26 @@ uint32 PS1ReadRawBlock(FileInfo *info, void **buffer, StorageDataSets set, uint3
     return size;
 }
 
+// MA-244: each pool's entries for the scene's own writes (SetTile, CopyTileLayer) come with the scene, before its block
+// (tools/data_disc.py PRIVATE_POOLS): 128 chunks / 256 rows / 64 segments, more where a stage writes more; past them a
+// write is dropped and counted (g_ps1ChunkOverflow, must stay 0)
 void PS1ReadChunkPool(FileInfo *info)
 {
-    uint32 bytes   = PS1ReadRawBlock(info, (void **)&ps1ChunkPool, DATASET_STG, PS1_CHUNK_PRIVATE * PS1_CHUNK_BYTES);
+    uint32 extra   = ReadInt16(info);
+    uint32 bytes   = PS1ReadRawBlock(info, (void **)&ps1ChunkPool, DATASET_STG, extra * PS1_CHUNK_BYTES);
     ps1ChunkShared = bytes / PS1_CHUNK_BYTES;
     ps1ChunkNext   = ps1ChunkShared;
-    ps1ChunkCap    = ps1ChunkShared + PS1_CHUNK_PRIVATE;
-    bytes          = PS1ReadRawBlock(info, (void **)&ps1RowPool, DATASET_STG, PS1_ROW_PRIVATE * PS1_ROW_BYTES);
+    ps1ChunkCap    = ps1ChunkShared + extra;
+    extra          = ReadInt16(info);
+    bytes          = PS1ReadRawBlock(info, (void **)&ps1RowPool, DATASET_STG, extra * PS1_ROW_BYTES);
     ps1RowShared   = bytes / PS1_ROW_BYTES;
     ps1RowNext     = ps1RowShared;
-    ps1RowCap      = ps1RowShared + PS1_ROW_PRIVATE;
-    bytes          = PS1ReadRawBlock(info, (void **)&ps1SegPool, DATASET_STG, PS1_SEG_PRIVATE * PS1_SEG_BYTES);
+    ps1RowCap      = ps1RowShared + extra;
+    extra          = ReadInt16(info);
+    bytes          = PS1ReadRawBlock(info, (void **)&ps1SegPool, DATASET_STG, extra * PS1_SEG_BYTES);
     ps1SegShared   = bytes / PS1_SEG_BYTES;
     ps1SegNext     = ps1SegShared;
-    ps1SegCap      = ps1SegShared + PS1_SEG_PRIVATE;
+    ps1SegCap      = ps1SegShared + extra;
 }
 } // namespace
 
@@ -751,9 +754,6 @@ void RSDK::LoadSceneAssets()
         // PS1 (docs/ports/mania/32 2.3): the entities go to compact records first (file slot, class, position, the active
         // variables), then PS1SceneEntitiesPlace compacts them as below and gives each slot a block of its class's size.
         PS1SceneEntitiesBegin();
-        // 7b: the "childCount" variables (Platform & co. move or read the next childCount slots: they never go dormant)
-        RETRO_HASH_MD5(ps1ChildHash);
-        GEN_HASH_MD5("childCount", ps1ChildHash);
 
         for (int32 i = 0; i < objectCount; ++i) {
             RETRO_HASH_MD5(objHash);
@@ -814,8 +814,6 @@ void RSDK::LoadSceneAssets()
                 }
 
                 editableVarList[varID].type = varList[e].type = ReadInt8(&info);
-                if (varList[e].active && HASH_MATCH_MD5(varHash, ps1ChildHash))
-                    PS1SceneChildVar((uint16)classID, varList[e].offset, varList[e].type);
             }
 
             uint16 entityCount = ReadInt16(&info);
