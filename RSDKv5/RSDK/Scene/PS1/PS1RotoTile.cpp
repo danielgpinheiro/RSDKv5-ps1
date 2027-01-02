@@ -186,12 +186,112 @@ inline bool PS1RotoSpan(const PS1RotoEdge *E, int32 ya, int32 yb, int32 &xmin, i
 }
 } // namespace
 
+#ifndef PS1_ROTO_HALF
+#define PS1_ROTO_HALF 1 // P33 (docs/perf/57): 0: every layer through the general path
+#endif
+#if PS1_ROTO_HALF
+// P33: a layer shown at exactly half size, not turned, on whole pixels (MMZ1's far plane, always): its tiles are 8x8 squares
+// on a grid, so no line table, no corner rows and no edge spans: the same quads in the same order as the general path
+// below, less those wholly off the clip. Returns the quads written, -1 when the lines are not such a grid
+__attribute__((optimize("O2"), noinline)) static int32 PS1RotoHalfDraw(TileLayer *layer, uint8 bank, int32 x1, int32 y1, int32 x2, int32 y2)
+{
+    const ScanlineInfo *sl = &scanlines[y1];
+    int32 px = sl->position.x, py = sl->position.y;
+    if ((px | py) & 0x1FFFF)
+        return -1;
+    {
+        const ScanlineInfo *s = sl, *se = sl + (y2 - y1);
+        int32 y = py;
+        do {
+            if (s->deform.x != 0x20000 || s->deform.y || s->position.x != px || s->position.y != y)
+                return -1;
+            ++s, y += 0x20000;
+        } while (s != se);
+    }
+    px >>= 17, py >>= 17; // the clip's corner in half-size pixels
+    uint32 wMask = (1u << layer->widthShift) - 1, hMask = (1u << layer->heightShift) - 1;
+    const uint16 *tileImage = PS1TileImageTable();
+    const uint8 *images     = (const uint8 *)PS1TileImages();
+    uint32 bankClut         = (uint32)(240 + bank) << 6;
+
+    PS1ChainDrawArea(x1, y1, x2, y2);
+    PS1Emit e;
+    EmitOpen(e);
+    uint32_t *w = e.w, *lim = e.hdr + 10, *end = e.end;
+    uint32 page  = 0xFFFFFFFF;
+    int32 quads  = 0;
+    uint32 ty    = (uint32)(py >> 3);
+    for (int32 y = y1 - (py & 7); y < y2; y += 8, ++ty) {
+        const uint16 *chunkRow = PS1ChunkRow(layer, (ty & hMask) >> 2);
+        const uint16 *rowSel   = ps1ChunkPool + (ty & 3);
+        uint32 yT = (uint32)(uint16)y << 16, yB = (uint32)(uint16)(y + 8) << 16;
+        // from the chunk the first column is in; its tiles before that column are off the clip
+        uint32 tx = (uint32)(px >> 3) & ~3u;
+        int32 x   = x1 - (px & 31);
+        for (; x < x2; tx += 4, x += 32) {
+            const uint16 *c = PS1ChunkTiles(rowSel, PS1ChunkAt(layer, chunkRow, (tx & wMask) >> 2));
+            if ((((const uint32 *)c)[0] & ((const uint32 *)c)[1]) == 0xFFFFFFFF)
+                continue;
+            int32 xt = x, xe = x + 32;
+            do {
+                uint32 t = *c++;
+                int32 xl = xt;
+                xt += 8;
+                if (t == 0xFFFF || xt <= x1 || xl >= x2)
+                    continue;
+                uint32 img = tileImage[t & 0x3FF];
+                if (img == PS1_TILE_NONE)
+                    continue;
+                uint32 img2 = img << 1, img4 = img << 2;
+                __asm__("" : "+r"(img2), "+r"(img4)); // (6-byte records, as below)
+                const uint8 *ti = images + img2 + img4;
+                uint32 uv = *(const uint16 *)ti, tpage = *(const uint16 *)(ti + 2), clut = *(const uint16 *)(ti + 4);
+                if (clut == 0xFFFF)
+                    clut = bankClut;
+                uint32 du = (uv & 0xFF) >= 240 ? 255 - (uv & 0xFF) : 16; // (an edge past the page is clamped, as below)
+                uint32 dv = uv >= 0xF000 ? 0xFF00 - (uv & 0xFF00) : 0x1000;
+                if (t & 0x400)
+                    uv += du, du = 0u - du;
+                if (t & 0x800)
+                    uv += dv, dv = 0u - dv;
+                if (__builtin_expect(w > lim - 4, 0))
+                    EmitFrag(w, lim, end, page);
+                uint32 xL = (uint16)xl, xR = (uint16)xt;
+                w[0] = 0x2C808080;
+                w[1] = yT | xL;
+                w[2] = clut << 16 | uv;
+                w[3] = yT | xR;
+                w[4] = tpage << 16 | (uv + du);
+                w[5] = yB | xL;
+                w[6] = uv + dv;
+                w[7] = yB | xR;
+                w[8] = uv + du + dv;
+                w += 9, page = tpage;
+                ++quads;
+            } while (xt != xe);
+        }
+    }
+    e.w = w, e.hdr = lim - 10, e.end = end, e.page = page;
+    EmitClose(e);
+    PS1ChainDrawAreaReset();
+    return quads;
+}
+#endif
+
 // The tile path (4.1d): one quad per tile the lines see
 __attribute__((optimize("O2"))) static int32 PS1RotoTileDraw(TileLayer *layer, uint8 bank)
 {
     int32 x1 = currentScreen->clipBound_X1, y1 = currentScreen->clipBound_Y1;
     int32 x2 = currentScreen->clipBound_X2, y2 = currentScreen->clipBound_Y2;
     int32 n = y2 - y1, xw = x2 - x1;
+#if PS1_ROTO_HALF
+    int32 half = PS1RotoHalfDraw(layer, bank, x1, y1, x2, y2);
+    if (half >= 0) {
+        g_ps1RotoQuads  = g_ps1RotoQuads + half;
+        g_ps1RotoLayers = g_ps1RotoLayers + 1;
+        return 0;
+    }
+#endif
     // R: the middle line's direction, narrowed to 11 bits
     const ScanlineInfo *sl = &scanlines[y1];
     int32 rx = sl[n >> 1].deform.x, ry = sl[n >> 1].deform.y;
